@@ -1,0 +1,55 @@
+"""Parallel and sequential web crawler package for CSC-440."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from crawler.common import (
+    CSV_FIELDNAMES,
+    DEFAULT_DELAY,
+    DEFAULT_RETRIES,
+    DEFAULT_TIMEOUT,
+    DEFAULT_USER_AGENT,
+    CrawlResult,
+    HostRateLimiter,
+    RobotsPolicyCache,
+    UrlEntry,
+    crawl_url,
+    extract_page_info,
+    load_urls,
+    validate_url,
+    write_results_csv,
+)
+
+__all__ = [
+    "CSV_FIELDNAMES",
+    "CrawlResult",
+    "DEFAULT_DELAY",
+    "DEFAULT_RETRIES",
+    "DEFAULT_TIMEOUT",
+    "DEFAULT_USER_AGENT",
+    "HostRateLimiter",
+    "RobotsPolicyCache",
+    "UrlEntry",
+    "crawl_parallel",
+    "crawl_sequential",
+    "crawl_url",
+    "extract_page_info",
+    "load_urls",
+    "validate_url",
+    "write_results_csv",
+]
+
+
+def __getattr__(name: str) -> Any:
+    # Lazily expose runner functions so `python -m crawler.sequential` /
+    # `python -m crawler.parallel` do not trigger runpy pre-import warnings.
+    if name == "crawl_sequential":
+        from crawler.sequential import crawl_sequential
+
+        return crawl_sequential
+    if name == "crawl_parallel":
+        from crawler.parallel import crawl_parallel
+
+        return crawl_parallel
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

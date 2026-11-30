@@ -1,0 +1,8 @@
+references/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+results.csv

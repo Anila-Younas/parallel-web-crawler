@@ -1,0 +1,26 @@
+{
+  "system": {
+    "python_version": "3.14.7",
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1245U",
+    "logical_cores": 12,
+    "ram_gb": 15.64
+  },
+  "benchmark_config": {
+    "url_counts": [
+      10,
+      30,
+      60,
+      100
+    ],
+    "worker_counts": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "repetitions": 5,
+    "simulated_host_count": 10,
+    "simulated_server_latency_s": 0.025
+  }
+}
