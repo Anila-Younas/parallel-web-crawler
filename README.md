@@ -9,7 +9,13 @@
 
 ## Overview
 
-This repository implements the complete software artifact for Assignments 1 and 2 (*Parallel Web Crawling Using Python Multithreading: A Performance-Oriented Study of Concurrent URL Fetching*): a **sequential baseline** crawler and a **shared-memory multithreaded** crawler using Python's `concurrent.futures.ThreadPoolExecutor`, sharing identical URL preprocessing, HTML extraction rules, timeouts, `robots.txt` compliance, polite per-host scheduling, optional bounded retries, and CSV output format.
+This repository implements a complete **sequential baseline** and **`concurrent.futures.ThreadPoolExecutor` parallel** web crawler in Python. Beyond fetching single URLs, the crawler supports:
+
+1. **Full structured data extraction** (`results.csv` scalar summary + `pages.jsonl` full text/headings/links/images + optional `--save-html` raw HTML archive).
+2. **Deterministic level-by-level parallel BFS crawling** (`--depth`, `--max-pages`, `--same-domain`, `--max-per-host`).
+3. **Static vs. dynamic page handling** (`page_type`, embedded JSON-LD/`__NEXT_DATA__`/`__INITIAL_STATE__` extraction, and optional Playwright rendering fallback via `--render`).
+4. **Change detection for dynamic content** (noise-normalized SHA-256 hashing, `--snapshot-dir` with conditional `If-None-Match`/`If-Modified-Since` `304` support, `changes.csv`, `--stability-check`, and `--monitor-runs`).
+5. **Uneven page-size resilience** (streaming `--max-bytes` cap, total per-request deadline, `--schedule {static-chunks,dynamic,largest-first}`, and per-worker utilization/imbalance metrics).
 
 ---
 
@@ -18,27 +24,35 @@ This repository implements the complete software artifact for Assignments 1 and 
 ```text
 .
 ├── crawler/
-│   ├── __init__.py               # Package exports (lazy runner exports for clean -m execution)
-│   ├── common.py                 # URL validation/loading, robots.txt cache, rate limiter, fetch, HTML extraction, CSV writer
-│   ├── sequential.py             # Sequential baseline crawler and CLI
-│   └── parallel.py               # ThreadPoolExecutor parallel crawler and CLI
+│   ├── __init__.py                   # Package exports (lazy runner exports for clean -m execution)
+│   ├── common.py                     # URL validation/normalization, BFS frontier, robots.txt, rate limiter, streaming fetch, extraction, CSV/JSONL
+│   ├── render.py                     # Optional per-thread Playwright JS rendering manager (--render, --render-workers)
+│   ├── snapshots.py                  # Noise-normalized hashing, snapshot persistence, conditional GET, difflib changes.csv
+│   ├── sequential.py                 # Sequential baseline crawler and CLI
+│   └── parallel.py                   # ThreadPoolExecutor parallel crawler and CLI (max 8 workers)
 ├── tests/
 │   ├── __init__.py
-│   ├── conftest.py               # Local multithreaded HTTP test server fixture
-│   ├── test_crawler.py           # Equivalence, ordering, error, robots.txt, and retry tests (9 tests)
-│   └── test_benchmark.py         # Offline benchmark CLI parsing, size-skipping, and output-path tests (3 tests)
-├── benchmark.py                  # Local & live benchmark suite + CSV/JSON/plot generator
-├── benchmark_results.csv         # Local benchmark metrics
+│   ├── conftest.py                   # Local ThreadingHTTPServer (static, js-app, next-data, changing, volatile, etag, huge, slow-drip, BFS site)
+│   ├── test_crawler.py               # Core sequential vs parallel equivalence & error-handling tests (9 tests)
+│   ├── test_features.py              # Extraction, BFS, dynamic detection, snapshots/304, streaming cap/deadline, scheduling tests (7 tests)
+│   └── test_benchmark.py             # Offline benchmark CLI, scenario, oversized-batch, and output-path tests (3 tests)
+├── benchmark.py                      # Local uniform, live internet, and local uneven benchmark suite
+├── benchmark_results.csv             # Local uniform benchmark metrics
 ├── benchmark_system_info.json
 ├── benchmark_plot.png
-├── benchmark_live_results.csv    # Live-internet benchmark metrics
+├── benchmark_live_results.csv        # Live-internet benchmark metrics
 ├── benchmark_live_system_info.json
 ├── benchmark_live_plot.png
-├── sample_urls.txt               # 121 verified public URLs across 121 distinct domains
-├── sample_results_seq.csv        # Sample sequential crawl output (first 30 URLs of sample_urls.txt)
-├── sample_results_par.csv        # Sample 4-worker parallel crawl output (first 30 URLs of sample_urls.txt)
+├── benchmark_uneven_results.csv      # Local uneven-size scheduling benchmark metrics
+├── benchmark_uneven_system_info.json
+├── benchmark_uneven_plot.png
+├── sample_urls.txt                   # 121 verified public URLs across 121 distinct domains
+├── sample_results_seq.csv            # Sample sequential crawl output (first 30 URLs of sample_urls.txt)
+├── sample_results_par.csv            # Sample 4-worker parallel crawl output (first 30 URLs of sample_urls.txt)
+├── DESIGN_NOTES.md                   # Concise architectural answers to professor review concerns
 ├── requirements.txt
-└── .gitignore                    # Excludes references/, caches, and results.csv (keeps sample_results_*.csv)
+├── requirements-render.txt           # Optional Playwright dependency
+└── .gitignore                        # Excludes references/, caches, results.csv, pages.jsonl, changes.csv, pages/, snapshots/
 ```
 
 ---
@@ -55,13 +69,21 @@ This repository implements the complete software artifact for Assignments 1 and 
    source .venv/bin/activate
    ```
 
-2. Install dependencies:
+2. Install core dependencies:
 
    ```bash
    pip install -r requirements.txt
    ```
 
-3. *(Optional)* To inspect the read-only study references locally (already excluded by `.gitignore`):
+3. *(Optional)* Install Playwright for JavaScript rendering (`--render auto` / `--render always`):
+
+   ```bash
+   pip install -r requirements-render.txt
+   playwright install chromium
+   ```
+   *(If Playwright is not installed, the crawler never crashes; it flags JS-heavy pages as `dynamic_suspected` and prints a single warning.)*
+
+4. *(Optional)* Clone the read-only study references locally (excluded by `.gitignore`):
 
    ```bash
    git clone https://github.com/10elements/crawler references/10elements-crawler
@@ -70,164 +92,153 @@ This repository implements the complete software artifact for Assignments 1 and 
 
 ---
 
-## Usage
+## How to Run (All Modes & Commands)
 
-### 1. Sequential Crawler
+### Crawling Commands
+
+- **Normal run (seed URLs only, sequential & parallel):**
+  ```bash
+  python -m crawler.sequential sample_urls.txt -o results.csv
+  python -m crawler.parallel sample_urls.txt -w 4 -o results.csv
+  ```
+- **Real BFS crawling (`--depth 2 --max-pages 100`):**
+  ```bash
+  python -m crawler.parallel sample_urls.txt --depth 2 --max-pages 100 -w 4 -o results.csv
+  ```
+- **Static vs. dynamic pages with JS fallback (`--render auto`):**
+  ```bash
+  python -m crawler.parallel sample_urls.txt --render auto --render-workers 2 -w 4 -o results.csv
+  ```
+- **Change detection, snapshots, & monitoring (`--snapshot-dir`, `--monitor-runs`):**
+  ```bash
+  python -m crawler.parallel sample_urls.txt --snapshot-dir snapshots --monitor-runs 3 --monitor-interval 10 --stability-check -w 4 -o results.csv
+  ```
+- **Uneven page sizes (`--schedule largest-first --max-bytes 2000000`):**
+  ```bash
+  python -m crawler.parallel sample_urls.txt --schedule largest-first --max-bytes 2000000 -w 4 -o results.csv
+  ```
+
+### All CLI Flags (`crawler.sequential` & `crawler.parallel`)
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-o`, `--output` | `results.csv` | Output CSV path (`pages.jsonl` and `changes.csv` are written beside it) |
+| `--pages-jsonl` | `<output_dir>/pages.jsonl` | Full extracted record per page (headings, text, links, images) |
+| `--save-html` | `False` | Save raw HTML files into `<output_dir>/pages/` |
+| `--depth` | `0` | BFS link-following depth (`0` = input URLs only) |
+| `--max-pages` | `200` | Maximum total pages crawled across BFS levels |
+| `--same-domain` / `--no-same-domain` | `True` | Restrict BFS discovery to seed hostnames |
+| `--max-per-host` | `50` | Maximum URLs queued per host in BFS mode |
+| `--render` | `auto` | JS rendering fallback: `off`, `auto`, or `always` |
+| `--render-workers` | `2` | Semaphore cap on concurrent Playwright browser renders |
+| `--snapshot-dir` | `None` | Directory for URL snapshots (enables `If-None-Match`/`If-Modified-Since` `304` & `changes.csv`) |
+| `--stability-check` | `False` | Fetch each page twice ~1 s apart to flag `volatile=true` |
+| `--monitor-runs` | `1` | Re-crawl the URL list `N` times and print per-run change summary |
+| `--monitor-interval` | `0.0` | Seconds to wait between monitoring runs |
+| `--max-bytes` | `2097152` (2 MiB) | Streaming byte cap per response (`truncated=true` if exceeded) |
+| `--schedule` *(parallel)* | `dynamic` | Scheduling strategy: `static-chunks`, `dynamic`, or `largest-first` |
+| `-w`, `--workers` *(parallel)* | `4` | Worker threads (`1..8` max) |
+| `-t`, `--timeout` | `10.0` | Total per-request deadline / socket timeout (seconds) |
+| `-d`, `--delay` | `0.1` | Polite per-host minimum delay (seconds) |
+| `-r`, `--retries` | `0` | Bounded retries on transient timeouts, connection errors, or `429`/`5xx` |
+| `--no-robots` | `False` | Disable `robots.txt` checking (enabled by default) |
+
+### Output Files
+
+- **`results.csv`**: Keeps original columns first (`id, url, title, status, link_count, fetch_duration, error`) followed by `final_url, content_type, meta_description, canonical_url, html_lang, h1_count, h2_count, h3_count, word_count, image_count, page_size_bytes, truncated, content_hash, page_type, fetch_ms, parse_ms, worker, crawled_at, depth, parent_url, etag, last_modified, change_status, volatile`.
+- **`pages.jsonl`**: One JSON object per crawled URL with full `text`, `h1`/`h2`/`h3` lists, `links` (`{url, text, internal}`), and `images` (`{src, alt}`).
+- **`changes.csv`** & **`snapshots/`**: Written by the main thread when `--snapshot-dir` or `--monitor-runs > 1` is active (`change_status`, `previous_hash`, `current_hash`, `added_lines`, `removed_lines` via `difflib`).
+- **`sample_results_seq.csv` & `sample_results_par.csv`**: Committed real outputs from running sequential and 4-worker parallel crawls on the first `30` URLs of `sample_urls.txt` (`30/30` succeeded in both). *Note: live websites change continuously, so `title`, `link_count`, and `fetch_duration` can differ slightly between runs.*
+
+### Tests & Benchmarks
 
 ```bash
-python -m crawler.sequential sample_urls.txt -o results.csv
-```
-
-Options:
-- `-o`, `--output`: Output CSV path (default: `results.csv`)
-- `-t`, `--timeout`: Per-request timeout in seconds (default: `10.0`)
-- `-d`, `--delay`: Minimum polite delay per host in seconds (default: `0.1`)
-- `-r`, `--retries`: Maximum retries for transient network errors or `429`/`5xx` responses (default: `0`)
-- `--no-robots`: Disable `robots.txt` checks (enabled by default)
-
-### 2. Parallel Crawler
-
-```bash
-python -m crawler.parallel sample_urls.txt -w 4 -o results.csv
-```
-
-Additional option:
-- `-w`, `--workers`: Number of `ThreadPoolExecutor` worker threads (default: `4`)
-
-### 3. Input, Sample Outputs & Output Specification
-
-- **Input ([sample_urls.txt](sample_urls.txt))**: Contains `121` distinct, verified public HTTPS URLs spread across `121` distinct domains (`1` URL per domain) so per-host rate limiting does not serialize parallel workers. Empty lines are stripped/ignored, duplicates are removed in `O(N)` while preserving first-seen order, and each unique entry receives a stable 1-based `id`.
-- **Output (`results.csv`)**: One row per unique URL, strictly in input order, with columns:
-  `id, url, title, status, link_count, fetch_duration, error`
-- **Sample Live Outputs**: [sample_results_seq.csv](sample_results_seq.csv) (sequential) and [sample_results_par.csv](sample_results_par.csv) (`4` workers) were generated on the first `30` URLs of `sample_urls.txt` (`30/30` succeeded in both: `174.042s` sequential vs. `78.628s` parallel). *Note: live websites update continuously, so `title`, `link_count`, and `fetch_duration` can differ slightly between runs.*
-- **No recursive crawling**: Only the target page is fetched and its `<a href="...">` links are counted.
-- **Error resilience**: Invalid URLs, `robots.txt` disallowances, timeouts, connection errors, HTTP 4xx/5xx responses, and non-HTML MIME types produce a row with a descriptive `error` message without stopping the crawl.
-
-### 4. Tests
-
-Run the offline automated test suite (spins up a local `ThreadingHTTPServer`; requires no internet):
-
-```bash
+# Offline test suite (no internet required; Playwright test skipped if not installed)
 python -m pytest -v
+
+# Local uniform benchmark (writes benchmark_results.csv, benchmark_plot.png)
+python benchmark.py
+
+# Live internet benchmark (writes benchmark_live_results.csv, benchmark_live_plot.png)
+python benchmark.py --mode live --urls-file sample_urls.txt
+
+# Quick live demo benchmark
+python benchmark.py --mode live --sizes 10 30 --reps 2
+
+# Local uneven page-size benchmark (writes benchmark_uneven_results.csv, benchmark_uneven_plot.png)
+python benchmark.py --scenario uneven
 ```
 
 ---
 
-## Design Explanation (Aligned with Assignments 1 & 2)
+## Architecture & Static vs. Dynamic Pages
 
-1. **Task Parallelism & Shared-Memory Scope (`crawler/parallel.py`)**:
-   For workloads of `10–100` URLs, single-machine shared-memory multithreading avoids the coordination overhead of distributed frameworks (Kafka/Redis). Each URL is submitted as an independent task to `ThreadPoolExecutor`.
-
-2. **Worker Isolation & Single-Writer CSV Output**:
-   Worker threads never write to `results.csv` and never mutate shared output lists. Each worker returns one immutable `CrawlResult` dataclass via its `Future`. The main thread collects completed futures via `as_completed()`, places each record at its original input index, and writes `results.csv` once at the end.
-
-3. **Thread-Safe HTTP Sessions, `robots.txt`, and Host-Based Politeness (`crawler/common.py`)**:
-   - **Thread-local `requests.Session`**: Each worker thread lazily creates and reuses a `threading.local()` session for HTTP keep-alive connection pooling, closed cleanly in a `finally` block.
-   - **Thread-safe `RobotsPolicyCache`**: Caches parsed `RobotFileParser` rules per origin (`scheme://netloc`) using per-origin locks so `robots.txt` is fetched at most once per host without blocking other hosts.
-   - **Per-host `HostRateLimiter`** (inspired by host-frontier scheduling in Mercator/Nutch/StormCrawler): Reserves future per-host dispatch timestamps under a brief lock and sleeps outside the lock so different hosts run concurrently while enforcing `max(min_delay, crawl_delay)` per host.
-   - **Optional bounded retries** (`--retries`): Supports limited retries with short linear backoff for transient timeouts, connection errors, and `429`/`5xx` status codes identically across sequential and parallel modes.
-
-4. **Why Multithreading Scales Under the GIL (and When It Doesn't)**:
-   Python's GIL serializes CPU bytecode execution, while socket I/O and `time.sleep()` release the GIL. I/O-bound page fetching overlaps cleanly across threads, whereas CPU-heavy HTML parsing on huge pages (e.g., `https://html.spec.whatwg.org/` with `69,468` `<a>` tags) stays GIL-bound and limits multi-worker speedup.
+- **Worker Isolation & Single-Writer Guarantee:** Workers never write to `results.csv`, `pages.jsonl`, `changes.csv`, `snapshots/`, or shared lists. Each worker owns a thread-local `requests.Session` (and, when rendering, a thread-local Playwright browser) and returns a single immutable `CrawlResult`. Only the **main thread** owns `visited`, builds each BFS level deterministically, manages snapshots, and writes all output files once at the end.
+- **Static vs. Dynamic Pages:**
+  - **Static:** All content is present in the server's initial HTML payload.
+  - **Dynamic:** Content is built/hydrated by client-side JavaScript after load (`#root`, `#app`, `#__next`, `#__nuxt`) and/or changes over time. We detect `dynamic_suspected`, extract embedded JSON-LD/`__NEXT_DATA__`/`window.__INITIAL_STATE__` cheaply without a browser, and optionally fall back to Playwright (`--render auto`) capped by `--render-workers`.
+- **Parser & GIL Honesty:** `common.py` uses `lxml` if installed, falling back to Python's built-in `html.parser`. HTML parsing is CPU-bound and serialized by CPython's GIL, so speedup on large HTML payloads is lower than on pure network-wait workloads (see uneven benchmark split below).
 
 ---
 
-## Live vs Local Benchmark
+## Measured Benchmark Results
 
-`benchmark.py` supports two modes (`--mode local` and `--mode live`), writing to separate output files so live runs never overwrite local results:
-
-- **Local mode (default):** Controlled, repeatable cluster of `10` local `ThreadingHTTPServer` origins (`0.03s` simulated latency, `0.01s` polite delay, `robots.txt` enabled). Writes `benchmark_results.csv`, `benchmark_system_info.json`, and `benchmark_plot.png`.
-  ```bash
-  python benchmark.py
-  ```
-- **Live mode:** Real public HTTPS URLs from `--urls-file` (default `sample_urls.txt`, `0.1s` polite delay, `robots.txt` enabled, `workers <= 8`). Performs an untimed DNS/TLS warm-up and shuffles configuration order per repetition to avoid network-drift bias. Writes `benchmark_live_results.csv`, `benchmark_live_system_info.json`, and `benchmark_live_plot.png`.
-  ```bash
-  python benchmark.py --mode live --urls-file sample_urls.txt
-  ```
-- **Quick live demo (faster for class/viva demos):**
-  ```bash
-  python benchmark.py --mode live --sizes 10 30 --reps 2
-  ```
-
-**Environment:** Python `3.14.7`, `Windows-11-10.0.26300-SP0`, `12th Gen Intel(R) Core(TM) i5-1245U` (`12` logical cores), `15.64 GiB` RAM. Speedup `S(p) = T_seq / T(p)`, efficiency `E(p) = S(p) / p` (Assignment 1 Section 7).
+**Test Environment:** Python `3.14.7`, `Windows-11-10.0.26300-SP0`, `12th Gen Intel(R) Core(TM) i5-1245U` (`12` logical cores), `15.64 GiB` RAM. Speedup `S(p) = T_seq / T(p)`, efficiency `E(p) = S(p) / p`.
 
 ### Investigation of Earlier >100% Local Efficiency
 
-An initial version of `benchmark.py` produced local speedups up to `9.23x` on `8` workers (`115%–117%` efficiency). Profiling isolated the true root causes:
-1. **`Connection: close` socket churn in `BenchmarkHandler`:** The local test server originally sent `Connection: close`, disabling HTTP/1.1 persistent connections in `requests.Session`. Every single URL (plus `/robots.txt`) had to open a fresh loopback TCP connection and spawn a new `ThreadingHTTPServer` thread (`~46ms/req` sequentially vs. `~32–36ms/req` with HTTP/1.1 `keep-alive`).
-2. **Cold start & fixed execution order:** Sequential runs executed cold first without an untimed warm-up or repetition shuffling.
-3. **Timer resolution ruled out:** Direct measurement of `time.sleep(0.025)` on this Windows host gave `mean = 25.75ms, std = 0.62ms` across 50 samples, proving Windows timer quantization was *not* the cause.
+An earlier version of `benchmark.py` recorded up to `9.23x` speedup on `8` workers (`115%–117%` efficiency). Profiling proved the root cause:
+1. `BenchmarkHandler` originally sent `Connection: close`, disabling HTTP/1.1 persistent connections in `requests.Session` and forcing every request (plus `/robots.txt`) to churn new loopback TCP sockets and server threads (`~46ms/req` sequentially vs. `~32–36ms/req` with `keep-alive`), alongside cold first-run bias and fixed execution order.
+2. Measuring `time.sleep(0.025)` over `50` trials yielded `mean = 25.75ms, std = 0.62ms`, **disproving** Windows timer quantization.
+3. Switching `BenchmarkHandler` to HTTP/1.1 `keep-alive`, adding an untimed warm-up, and shuffling configuration order per repetition brought all multi-worker local efficiencies below `100%` (`62.87%–98.84%`).
 
-After switching `BenchmarkHandler` to HTTP/1.1 persistent connections (`keep-alive`), adding an untimed warm-up, and shuffling configuration order per repetition, all multi-worker local efficiencies dropped below `100%` (`62.87%–98.84%`).
+### 1. Local Uniform vs. Live Internet Summary
 
-### Local Benchmark Results (`python benchmark.py`, 5 reps)
+| Metric (30 URLs) | Local Uniform (`0.03s` latency, 5 reps) | Live Internet (`--timeout 6`, 2 reps) |
+| :--- | :--- | :--- |
+| Sequential Avg Time | `1.1487s` (`±0.0101s`) | `86.4182s` (`±20.5136s`) |
+| 4-Worker Speedup | `3.49x` (`87.35%` eff.) | `2.57x` (`64.30%` eff.) |
+| 8-Worker Speedup | `6.39x` (`79.87%` eff.) | `2.68x` (`33.46%` eff.) |
+| Transient Errors | `0.0 / 30` | `0.0–1.5 / 30` |
 
-| URLs | Mode | Workers (`p`) | Avg Time (s) | Std Dev (s) | Speedup `S(p)` | Efficiency `E(p)` |
-| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| 10 | sequential | 1 | 0.4922 | 0.0204 | 1.00x | 100.00% |
-| 10 | parallel | 1 | 0.4932 | 0.0264 | 1.00x | 99.80% |
-| 10 | parallel | 2 | 0.2507 | 0.0222 | 1.96x | 98.15% |
-| 10 | parallel | 4 | 0.1369 | 0.0162 | 3.60x | 89.89% |
-| 10 | parallel | 8 | 0.0978 | 0.0091 | 5.03x | 62.87% |
-| 30 | sequential | 1 | 1.1487 | 0.0101 | 1.00x | 100.00% |
-| 30 | parallel | 1 | 1.1552 | 0.0189 | 0.99x | 99.44% |
-| 30 | parallel | 2 | 0.6102 | 0.0245 | 1.88x | 94.13% |
-| 30 | parallel | 4 | 0.3288 | 0.0140 | 3.49x | 87.35% |
-| 30 | parallel | 8 | 0.1798 | 0.0071 | 6.39x | 79.87% |
-| 60 | sequential | 1 | 2.1561 | 0.0278 | 1.00x | 100.00% |
-| 60 | parallel | 1 | 2.1478 | 0.0140 | 1.00x | 100.38% |
-| 60 | parallel | 2 | 1.1060 | 0.0242 | 1.95x | 97.47% |
-| 60 | parallel | 4 | 0.6063 | 0.0220 | 3.56x | 88.90% |
-| 60 | parallel | 8 | 0.3435 | 0.0123 | 6.28x | 78.45% |
-| 100 | sequential | 1 | 3.4875 | 0.0256 | 1.00x | 100.00% |
-| 100 | parallel | 1 | 3.5007 | 0.0294 | 1.00x | 99.62% |
-| 100 | parallel | 2 | 1.7641 | 0.0621 | 1.98x | 98.84% |
-| 100 | parallel | 4 | 0.9746 | 0.0300 | 3.58x | 89.46% |
-| 100 | parallel | 8 | 0.5293 | 0.0095 | 6.59x | 82.36% |
+*Full tables are saved in [benchmark_results.csv](benchmark_results.csv) and [benchmark_live_results.csv](benchmark_live_results.csv).*
 
 ![Local Benchmark Plot](benchmark_plot.png)
+![Live Benchmark Plot](benchmark_live_plot.png)
 
-### Live Internet Benchmark Results (`--mode live --sizes 10 30 --reps 2 --timeout 6`)
+### 2. Uneven Page-Size Scheduling (`python benchmark.py --scenario uneven`, 40 URLs, 5 reps)
 
-| URLs | Mode | Workers (`p`) | Avg Time (s) | Std Dev (s) | Speedup `S(p)` | Efficiency `E(p)` | Avg OK / Err |
-| ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| 10 | sequential | 1 | 15.1480 | 0.1360 | 1.00x | 100.00% | 10.0 / 0.0 |
-| 10 | parallel | 1 | 14.6446 | 1.0026 | 1.03x | 103.44% | 10.0 / 0.0 |
-| 10 | parallel | 2 | 13.0531 | 1.7897 | 1.16x | 58.02% | 10.0 / 0.0 |
-| 10 | parallel | 4 | 7.7360 | 2.5234 | 1.96x | 48.95% | 10.0 / 0.0 |
-| 10 | parallel | 8 | 6.8759 | 4.3345 | 2.20x | 27.54% | 10.0 / 0.0 |
-| 30 | sequential | 1 | 86.4182 | 20.5136 | 1.00x | 100.00% | 29.5 / 0.5 |
-| 30 | parallel | 1 | 80.6699 | 13.0794 | 1.07x | 107.13% | 28.5 / 1.5 |
-| 30 | parallel | 2 | 41.4340 | 4.9358 | 2.09x | 104.28% | 30.0 / 0.0 |
-| 30 | parallel | 4 | 33.5991 | 5.0434 | 2.57x | 64.30% | 30.0 / 0.0 |
-| 30 | parallel | 8 | 32.2852 | 16.3435 | 2.68x | 33.46% | 30.0 / 0.0 |
+Workload: `80%` ~5 KB (`32` URLs), `15%` ~200 KB (`6` URLs), `5%` ~3 MB (`2` URLs near tail) at throttled local bandwidth.
 
-![Live Internet Benchmark Plot](benchmark_live_plot.png)
+| Schedule | Workers (`p`) | Avg Time (s) | Std Dev (s) | Speedup `S(p)` | Utilization | Imbalance | Avg Fetch (ms) | Avg Parse (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sequential | 1 | 5.1989 | 0.0687 | 1.00x | 99.8% | 1.00x | 2482.8 | 2529.8 |
+| static-chunks | 2 | 4.2227 | 0.0867 | 1.23x | 65.8% | 1.52x | 2939.8 | 2503.2 |
+| static-chunks | 4 | 3.9841 | 0.0680 | 1.30x | 38.4% | 2.60x | 3493.3 | 2481.2 |
+| static-chunks | 8 | 3.1544 | 0.1401 | 1.65x | 35.4% | 2.81x | 5296.6 | 3421.7 |
+| dynamic | 2 | 3.7240 | 0.0459 | 1.40x | 87.9% | 1.14x | 3896.7 | 2541.2 |
+| dynamic | 4 | 3.3487 | 0.0699 | 1.55x | 58.0% | 1.72x | 4231.7 | 3410.3 |
+| dynamic | 8 | 3.1575 | 0.1084 | 1.65x | 36.6% | 2.73x | 5912.9 | 3109.9 |
+| **largest-first** | 2 | 3.8243 | 0.1894 | 1.36x | **99.6%** | **1.00x** | 2923.2 | 4398.8 |
+| **largest-first** | **4** | **3.0303** | 0.0928 | **1.72x** | **64.7%** | **1.54x** | 3970.4 | 3711.3 |
+| **largest-first** | 8 | **3.0823** | 0.1331 | **1.69x** | **42.1%** | **2.37x** | 5301.3 | 4795.6 |
 
-### Local vs. Live Comparison Summary
+### 3. Fetch vs. Parse Time Split & GIL Effect (Sequential Full Extraction)
 
-| Metric (30 URLs) | Local (`0.03s` sim latency) | Live Internet (`--timeout 6`) | Why They Differ |
-| :--- | :--- | :--- | :--- |
-| Sequential Avg Time | `1.1487s` (`±0.0101s`) | `86.4182s` (`±20.5136s`) | Real TLS handshakes, WAN latency, and server variance dominate live runs |
-| 4-Worker Speedup | `3.49x` (`87.35%` eff.) | `2.57x` (`64.30%` eff.) | Slow outlier hosts and large HTML pages constrain live scaling |
-| 8-Worker Speedup | `6.39x` (`79.87%` eff.) | `2.68x` (`33.46%` eff.) | `html.spec.whatwg.org` (`69,468` links) creates a GIL/straggler floor near `~32s` |
-| Transient Failures | `0.0 / 30` | `0.0–1.5 / 30` | Live hosts occasionally exceed `6s` timeout; crawler records errors without crashing |
+| Page Size Class | Samples | Avg Fetch (ms) | Avg Parse (ms) | Parse Share |
+| :--- | ---: | ---: | ---: | ---: |
+| Small (~5 KB) | 160 | 14.84 | 9.23 | 38.4% |
+| Medium (~200 KB) | 30 | 77.11 | 79.61 | 50.8% |
+| Big (~3 MB) | 10 | 772.66 | 878.37 | 53.2% |
+
+*Stretch evaluation:* Parsing `2 × 3 MB` HTML pages took `1.855s` with threads/sequential vs. `1.077s` in a warm `ProcessPoolExecutor(2)`, but **`1.835s`** in a cold Windows `spawn` `ProcessPoolExecutor(2)` (~`0.76s` process-spawn/IPC overhead). Because cold spawning negates the gain for small counts of large pages, `ProcessPoolExecutor` parsing was intentionally skipped.
+
+![Uneven Benchmark Plot](benchmark_uneven_plot.png)
 
 ---
 
 ## Acknowledgements / References
 
-1. **10elements/crawler** (`https://github.com/10elements/crawler`)
-   - **License:** No `LICENSE` file or explicit license terms are included in the repository (`README.md` leaves the `## License` section empty); default copyright applies, and no code was copied or imported.
-   - **What was learned:** Replacing manual `threading.Thread` + `queue.Queue` worker boilerplate (`crawler.py`) with `concurrent.futures.ThreadPoolExecutor` (`crawler_concurrent.py`), and understanding I/O concurrency under the GIL vs. `ProcessPoolExecutor`.
-
-2. **erikvanzijst Python crawler gist** (`https://gist.github.com/71fc21fb10b8a112b741b7c152cb6248`)
-   - **License:** No `LICENSE` file or explicit license header is present in the gist; default copyright applies, and no code was copied or imported.
-   - **What was learned:** Structuring comparable single-threaded (`st.py`), multithreaded (`mt.py`), and multiprocessing (`mp.py`, `mp2.py`) crawlers; reusing `requests.Session` for connection pooling; and avoiding shared mutable `Session`/counter state across worker threads by using thread-local sessions and returning immutable records to the main thread.
-
-3. **Academic & Technical References (from Assignments 1 & 2)**
-   - J. Cho and H. Garcia-Molina, *"Parallel Crawlers,"* Proceedings of the 11th International World Wide Web Conference (WWW), 2002, pp. 124–135.
-   - A. Heydon and M. Najork, *"Mercator: A Scalable, Extensible Web Crawler,"* World Wide Web, vol. 2, pp. 219–229, 1999.
-   - **Python Standard Library Documentation** (`https://docs.python.org/3/library/`): `concurrent.futures`, `time`, `csv`, `threading`, `urllib.robotparser`, `urllib.parse`, `http.server`.
-   - **Requests Documentation** (`https://requests.readthedocs.io/`): `requests.Session`, timeouts, and exception handling.
-   - **Beautiful Soup 4 Documentation** (`https://www.crummy.com/software/BeautifulSoup/bs4/doc/`): HTML parsing and tag queries.
+1. **10elements/crawler** (`https://github.com/10elements/crawler`) — *License:* No `LICENSE` file or explicit license terms are present (`README.md` leaves `## License` blank); default copyright applies, and no code was copied or imported. Learned `ThreadPoolExecutor` setup and GIL concurrency tradeoffs.
+2. **erikvanzijst Python crawler gist** (`https://gist.github.com/71fc21fb10b8a112b741b7c152cb6248`) — *License:* No `LICENSE` file or license header present; default copyright applies, and no code was copied or imported. Learned comparable `st.py`/`mt.py`/`mp.py` architecture and why thread-local `requests.Session` + worker return records avoid shared-state races.
+3. **Academic & Technical References:** Cho & Garcia-Molina (*Parallel Crawlers*, WWW 2002), Heydon & Najork (*Mercator*, 1999), Python Standard Library docs (`concurrent.futures`, `urllib.robotparser`, `urllib.parse`, `difflib`, `csv`, `threading`, `time.perf_counter`), Requests docs, Beautiful Soup 4 docs, and Playwright Python docs.

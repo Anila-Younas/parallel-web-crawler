@@ -1,0 +1,29 @@
+# Design Notes — Answering Professor Review Concerns (CSC-440)
+
+## 1. How Every Page Is Read in Parallel & What Data We Extract
+
+Instead of only fetching titles and link counts, every page is streamed and parsed in parallel across `ThreadPoolExecutor` workers (capped at `<= 8` workers), each using its own `threading.local()` `requests.Session` for thread-safe HTTP keep-alive connection pooling:
+
+- **Per-page extraction (`crawler/common.py`):** Each worker extracts `final_url` (after redirects), `status`, `content_type`, `title`, `meta_description`, `canonical_url`, `html_lang`, `h1`/`h2`/`h3` heading lists, cleaned visible text (`<script>`, `<style>`, `<noscript>` removed), `word_count`, full `links` (`{url, text, internal}`), `images` (`{src, alt}`), `page_size_bytes`, `truncated`, `content_hash` (SHA-256 of normalized text), `page_type`, `fetch_ms`, `parse_ms`, `worker` thread name, `crawled_at` (UTC ISO), `depth`, `parent_url`, `etag`, `last_modified`, `change_status`, and `volatile`.
+- **Real crawling (level-by-level BFS):** With `--depth > 0`, the crawler runs deterministic breadth-first search (`--max-pages`, `--same-domain`, `--max-per-host`). Workers **never** write to files or mutate shared state; they return immutable `CrawlResult` objects. Only the **main thread** owns the `visited` set, builds the next frontier sorted by `(depth, discovery order)`, and writes `results.csv` (scalar summary) and `pages.jsonl` (full records) once at the end.
+
+## 2. Static vs. Dynamic Pages & Handling Changing Information
+
+- **Definitions:** A **static** page delivers its content directly in the initial server HTML. A **dynamic** page constructs or mutates its DOM via client-side JavaScript after load, and/or changes its content over time.
+- **Two-tier dynamic handling:**
+  1. Pages with short visible text (`< 200` chars) and JS/SPA markers (`<script>`, empty `#root`/`#app`/`#__next`/`#__nuxt`, or `"enable JavaScript"` `<noscript>`) are flagged `dynamic_suspected`.
+  2. **Cheap fix first:** Embedded JSON state (`application/ld+json`, `__NEXT_DATA__`, `window.__INITIAL_STATE__`) is parsed directly without launching a browser.
+  3. **Browser fallback (`--render {off,auto,always}`):** When Playwright is installed, per-thread Chromium instances (`threading.local()`, concurrency bounded by `--render-workers` semaphore) wait for `networkidle` and 500 ms DOM text stability before re-extracting (`page_type=dynamic_rendered`). If Playwright is absent, the crawler emits one warning and keeps `dynamic_suspected` without crashing.
+- **Handling changing information & honest limits:**
+  - `content_hash` is computed after stripping timestamps, dates, times, CSRF/nonces, session IDs, and view counters (`crawler/snapshots.py`), preventing noisy false positives.
+  - `--snapshot-dir` stores previous hashes/ETags/`Last-Modified`, issues conditional GETs (`If-None-Match` / `If-Modified-Since`) so `304` responses skip body downloads (`change_status=unchanged`), and writes `changes.csv` with `difflib` line counts.
+  - `--stability-check` re-fetches ~1 s later to flag `volatile=true` pages whose normalized content changes on its own; `--monitor-runs N --monitor-interval S` tracks changes over repeated runs.
+  - **Honest limitations:** Any crawl remains a point-in-time snapshot between runs, and full headless browser rendering adds seconds of CPU/memory overhead per page compared to raw HTTP fetching.
+
+## 3. Handling Uneven Page Sizes (Cap, Deadline, Scheduling, & Measured Results)
+
+- **Streaming cap & total deadline:** Responses stream via `requests.get(..., stream=True)` and `raw.read1()`, stopping at `--max-bytes` (default `2 MiB`, setting `truncated=true`) and enforcing a total per-request wall-clock deadline (`timeout`) so `/huge` (50 MB) streams stay bounded in memory and `/slow-drip` servers cannot stall a worker indefinitely.
+- **Scheduling (`--schedule {static-chunks,dynamic,largest-first}`):** On a realistic mixed workload (`40` local pages: `80%` ~5 KB, `15%` ~200 KB, `5%` ~3 MB at throttled bandwidth, `5` reps, sequential baseline `5.1989s`):
+  - At `p = 4`: `static-chunks` took `3.9841s` (`1.30x`, `38.4%` util, `2.60x` imbalance); `dynamic` took `3.3487s` (`1.55x`, `58.0%` util, `1.72x` imbalance); **`largest-first` (LPT)** achieved **`3.0303s` (`1.72x`, `64.7%` util, `1.54x` imbalance)** by starting the `3 MB` pages early.
+  - At `p = 8`: `largest-first` reached `3.0823s` (`1.69x`, `2.37x` imbalance) vs `dynamic` `3.1575s` (`1.65x`, `2.73x` imbalance) and `static-chunks` `3.1544s` (`1.65x`, `2.81x` imbalance).
+- **GIL impact & ProcessPool evaluation:** Sequential fetch vs. parse split showed parsing takes `9.23ms` (`38.4%`) on ~5 KB pages, `79.61ms` (`50.8%`) on ~200 KB pages, and **`878.37ms` (`53.2%`) on ~3 MB pages**. Because Python HTML parsing (`html.parser`) is CPU-bound under the GIL, total speedup caps around `~1.7x` on uneven heavy-HTML mixes. Offloading `2 × 3 MB` parses to a *warm* `ProcessPoolExecutor(2)` cut parse time from `1.855s` to `1.077s`, but a *cold* Windows `spawn` `ProcessPoolExecutor(2)` took `1.835s` (~0.76s spawn/IPC overhead), so process-pool parsing was intentionally skipped.
