@@ -34,6 +34,12 @@ from crawler.render import (
     RENDER_MODES,
     RenderManager,
 )
+from crawler.snapshots import (
+    SnapshotHint,
+    compute_normalized_hash,
+    evaluate_and_update_snapshots,
+    load_snapshot_hints,
+)
 
 CSV_FIELDNAMES: tuple[str, ...] = (
     "id",
@@ -63,6 +69,10 @@ CSV_FIELDNAMES: tuple[str, ...] = (
     "crawled_at",
     "depth",
     "parent_url",
+    "etag",
+    "last_modified",
+    "change_status",
+    "volatile",
 )
 
 DEFAULT_TIMEOUT: float = 10.0
@@ -71,6 +81,7 @@ DEFAULT_RETRIES: int = 0
 DEFAULT_DEPTH: int = 0
 DEFAULT_MAX_PAGES: int = 200
 DEFAULT_MAX_PER_HOST: int = 50
+DEFAULT_STABILITY_DELAY: float = 1.0
 DEFAULT_USER_AGENT: str = "CSC440ParallelCrawler/1.0"
 HTML_CONTENT_TYPES: frozenset[str] = frozenset({"text/html", "application/xhtml+xml"})
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
@@ -213,6 +224,10 @@ class CrawlResult:
     crawled_at: str = field(default_factory=_utc_now_iso)
     depth: int = 0
     parent_url: str = ""
+    etag: str = ""
+    last_modified: str = ""
+    change_status: str = ""
+    volatile: bool = False
     raw_html: str | None = None
 
     def to_csv_row(self) -> dict[str, object]:
@@ -245,6 +260,10 @@ class CrawlResult:
             "crawled_at": self.crawled_at,
             "depth": self.depth,
             "parent_url": self.parent_url,
+            "etag": self.etag,
+            "last_modified": self.last_modified,
+            "change_status": self.change_status,
+            "volatile": self.volatile,
         }
 
     def to_jsonl_dict(self) -> dict[str, object]:
@@ -278,6 +297,10 @@ class CrawlResult:
             "crawled_at": self.crawled_at,
             "depth": self.depth,
             "parent_url": self.parent_url,
+            "etag": self.etag,
+            "last_modified": self.last_modified,
+            "change_status": self.change_status,
+            "volatile": self.volatile,
             "error": self.error,
         }
 
@@ -759,7 +782,7 @@ def extract_full_page_data(
         visible_text = _normalize_whitespace(f"{raw_visible_text} {embedded_text}")
 
     word_count = len(visible_text.split()) if visible_text else 0
-    content_hash = compute_sha256(visible_text)
+    content_hash = compute_normalized_hash(visible_text)
 
     return ExtractedPageData(
         title=title,
@@ -831,11 +854,15 @@ def crawl_url(
     save_html: bool = False,
     render_mode: str = DEFAULT_RENDER_MODE,
     render_manager: RenderManager | None = None,
+    snapshot_hint: SnapshotHint | None = None,
+    stability_check: bool = False,
+    stability_delay: float = DEFAULT_STABILITY_DELAY,
 ) -> CrawlResult:
     """Fetch a single URL and extract full page metadata without following links.
 
     Handles invalid URLs, robots.txt disallowances, timeouts, connection errors,
-    HTTP error codes, non-HTML responses, and optional JS rendering gracefully.
+    HTTP error codes, non-HTML responses, optional JS rendering, conditional GET
+    (If-None-Match / If-Modified-Since), and stability checks gracefully.
     """
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
@@ -868,6 +895,13 @@ def crawl_url(
         effective_delay = max(min_delay, crawl_delay or 0.0)
         attempts = max_retries + 1
 
+        req_headers: dict[str, str] = {"User-Agent": user_agent}
+        if snapshot_hint is not None and not stability_check:
+            if snapshot_hint.etag:
+                req_headers["If-None-Match"] = snapshot_hint.etag
+            if snapshot_hint.last_modified:
+                req_headers["If-Modified-Since"] = snapshot_hint.last_modified
+
         for attempt in range(attempts):
             active_limiter.wait_for_host(host_key, effective_delay)
 
@@ -876,7 +910,7 @@ def crawl_url(
                 response = active_session.get(
                     entry.url,
                     timeout=timeout,
-                    headers={"User-Agent": user_agent},
+                    headers=req_headers,
                     proxies=_proxies_for_url(entry.url),
                 )
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
@@ -915,6 +949,41 @@ def crawl_url(
             if status_code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
                 time.sleep(0.1 * (attempt + 1))
                 continue
+
+            resp_etag = response.headers.get("ETag", "")
+            resp_last_mod = response.headers.get("Last-Modified", "")
+
+            if status_code == 304 and snapshot_hint is not None:
+                return CrawlResult(
+                    id=entry.id,
+                    url=entry.url,
+                    title=snapshot_hint.title,
+                    status=304,
+                    link_count=snapshot_hint.link_count,
+                    fetch_duration=time.perf_counter() - start,
+                    error="",
+                    final_url=snapshot_hint.final_url or entry.url,
+                    content_type=snapshot_hint.content_type,
+                    meta_description=snapshot_hint.meta_description,
+                    canonical_url=snapshot_hint.canonical_url,
+                    html_lang=snapshot_hint.html_lang,
+                    text=snapshot_hint.text,
+                    word_count=snapshot_hint.word_count,
+                    page_size_bytes=snapshot_hint.page_size_bytes,
+                    truncated=False,
+                    content_hash=snapshot_hint.content_hash,
+                    page_type=snapshot_hint.page_type,
+                    fetch_ms=fetch_ms,
+                    parse_ms=0.0,
+                    worker=threading.current_thread().name,
+                    crawled_at=_utc_now_iso(),
+                    depth=entry.depth,
+                    parent_url=entry.parent_url,
+                    etag=resp_etag or snapshot_hint.etag,
+                    last_modified=resp_last_mod or snapshot_hint.last_modified,
+                    change_status="unchanged",
+                    volatile=False,
+                )
 
             final_url = response.url or entry.url
             raw_content_type = response.headers.get("Content-Type", "")
@@ -987,11 +1056,31 @@ def crawl_url(
                         if save_html:
                             raw_html = rendered_html
                 except Exception:
-                    # Keep the static/dynamic_suspected extraction if browser render fails.
                     pass
                 finally:
                     if owns_rm:
                         active_rm.close()
+
+            volatile = False
+            if stability_check:
+                if stability_delay > 0:
+                    time.sleep(stability_delay)
+                active_limiter.wait_for_host(host_key, effective_delay)
+                try:
+                    second_resp = active_session.get(
+                        entry.url,
+                        timeout=timeout,
+                        headers={"User-Agent": user_agent},
+                        proxies=_proxies_for_url(entry.url),
+                    )
+                    if second_resp.status_code < 400:
+                        second_extracted = extract_full_page_data(
+                            second_resp.content or b"",
+                            base_url=second_resp.url or final_url,
+                        )
+                        volatile = second_extracted.content_hash != extracted.content_hash
+                except requests.RequestException:
+                    pass
 
             return CrawlResult(
                 id=entry.id,
@@ -1023,6 +1112,10 @@ def crawl_url(
                 crawled_at=_utc_now_iso(),
                 depth=entry.depth,
                 parent_url=entry.parent_url,
+                etag=resp_etag,
+                last_modified=resp_last_mod,
+                change_status="",
+                volatile=volatile,
                 raw_html=raw_html,
             )
 
@@ -1087,6 +1180,77 @@ def write_crawl_outputs(
             Path(html_dir) if html_dir is not None else csv_path.with_name("pages")
         )
         write_saved_html_files(target_html_dir, results)
+
+
+def run_monitored_crawl(
+    entries: Sequence[UrlEntry],
+    crawl_once_fn: Any,
+    output_path: str | Path,
+    *,
+    snapshot_dir: str | Path | None = None,
+    changes_csv_path: str | Path | None = None,
+    pages_jsonl_path: str | Path | None = None,
+    save_html: bool = False,
+    html_dir: str | Path | None = None,
+    monitor_runs: int = 1,
+    monitor_interval: float = 0.0,
+) -> list[CrawlResult]:
+    """Orchestrate 1..N crawl runs, snapshot diffs, and file outputs on the main thread."""
+    if monitor_runs < 1:
+        raise ValueError("monitor_runs must be >= 1")
+    if monitor_interval < 0:
+        raise ValueError("monitor_interval must be >= 0")
+
+    csv_path = Path(output_path)
+    previous_hints: dict[str, SnapshotHint] = (
+        load_snapshot_hints(snapshot_dir, [entry.url for entry in entries])
+        if snapshot_dir is not None
+        else {}
+    )
+    resolved_changes_csv = (
+        Path(changes_csv_path)
+        if changes_csv_path is not None
+        else (
+            csv_path.with_name("changes.csv")
+            if (snapshot_dir is not None or monitor_runs > 1)
+            else None
+        )
+    )
+
+    final_results: list[CrawlResult] = []
+    if monitor_runs > 1:
+        print("Run | Total | New | Unchanged | Changed | Volatile | Failed")
+        print("----+-------+-----+-----------+---------+----------+-------")
+
+    for run_idx in range(1, monitor_runs + 1):
+        if run_idx > 1 and monitor_interval > 0:
+            time.sleep(monitor_interval)
+
+        raw_results = crawl_once_fn(previous_hints)
+        if snapshot_dir is not None or monitor_runs > 1 or resolved_changes_csv is not None:
+            final_results, counts = evaluate_and_update_snapshots(
+                raw_results,
+                previous_hints=previous_hints,
+                snapshot_dir=snapshot_dir,
+                changes_csv_path=resolved_changes_csv,
+            )
+            if monitor_runs > 1:
+                print(
+                    f"{run_idx:3d} | {counts['total']:5d} | {counts['new']:3d} | "
+                    f"{counts['unchanged']:9d} | {counts['changed']:7d} | "
+                    f"{counts['volatile']:8d} | {counts['failed']:6d}"
+                )
+        else:
+            final_results = list(raw_results)
+
+    write_crawl_outputs(
+        csv_path,
+        final_results,
+        pages_jsonl_path=pages_jsonl_path,
+        save_html=save_html,
+        html_dir=html_dir,
+    )
+    return final_results
 
 
 def build_cli_summary(results: Sequence[CrawlResult], elapsed: float) -> str:

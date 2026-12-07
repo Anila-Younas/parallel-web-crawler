@@ -29,18 +29,20 @@ from crawler.common import (
     DEFAULT_MAX_PAGES,
     DEFAULT_MAX_PER_HOST,
     DEFAULT_RETRIES,
+    DEFAULT_STABILITY_DELAY,
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
     CrawlResult,
     HostRateLimiter,
     RobotsPolicyCache,
+    SnapshotHint,
     UrlEntry,
     build_cli_summary,
     build_next_bfs_frontier,
     crawl_url,
     load_urls,
     prepare_bfs_state,
-    write_crawl_outputs,
+    run_monitored_crawl,
 )
 from crawler.render import (
     DEFAULT_RENDER_MODE,
@@ -66,6 +68,9 @@ def crawl_entries_parallel(
     max_per_host: int = DEFAULT_MAX_PER_HOST,
     render_mode: str = DEFAULT_RENDER_MODE,
     render_workers: int = DEFAULT_RENDER_WORKERS,
+    snapshot_hints: dict[str, SnapshotHint] | None = None,
+    stability_check: bool = False,
+    stability_delay: float = DEFAULT_STABILITY_DELAY,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
 
@@ -120,6 +125,9 @@ def crawl_entries_parallel(
             save_html=save_html,
             render_mode=render_mode,
             render_manager=render_manager,
+            snapshot_hint=(snapshot_hints.get(entry.url) if snapshot_hints else None),
+            stability_check=stability_check,
+            stability_delay=stability_delay,
         )
 
     if max_depth == 0:
@@ -192,33 +200,45 @@ def crawl_parallel(
     max_per_host: int = DEFAULT_MAX_PER_HOST,
     render_mode: str = DEFAULT_RENDER_MODE,
     render_workers: int = DEFAULT_RENDER_WORKERS,
+    snapshot_dir: str | Path | None = None,
+    changes_csv_path: str | Path | None = None,
+    stability_check: bool = False,
+    stability_delay: float = DEFAULT_STABILITY_DELAY,
+    monitor_runs: int = 1,
+    monitor_interval: float = 0.0,
 ) -> list[CrawlResult]:
-    """Load URLs from input_path, crawl in parallel (optionally BFS), and write outputs."""
+    """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
     entries = load_urls(input_path)
-    results = crawl_entries_parallel(
+    return run_monitored_crawl(
         entries,
-        max_workers=max_workers,
-        timeout=timeout,
-        min_delay=min_delay,
-        max_retries=max_retries,
-        respect_robots=respect_robots,
-        user_agent=user_agent,
-        save_html=save_html,
-        max_depth=max_depth,
-        max_pages=max_pages,
-        same_domain=same_domain,
-        max_per_host=max_per_host,
-        render_mode=render_mode,
-        render_workers=render_workers,
-    )
-    write_crawl_outputs(
+        lambda hints: crawl_entries_parallel(
+            entries,
+            max_workers=max_workers,
+            timeout=timeout,
+            min_delay=min_delay,
+            max_retries=max_retries,
+            respect_robots=respect_robots,
+            user_agent=user_agent,
+            save_html=save_html,
+            max_depth=max_depth,
+            max_pages=max_pages,
+            same_domain=same_domain,
+            max_per_host=max_per_host,
+            render_mode=render_mode,
+            render_workers=render_workers,
+            snapshot_hints=hints,
+            stability_check=stability_check,
+            stability_delay=stability_delay,
+        ),
         output_path,
-        results,
+        snapshot_dir=snapshot_dir,
+        changes_csv_path=changes_csv_path,
         pages_jsonl_path=pages_jsonl_path,
         save_html=save_html,
         html_dir=html_dir,
+        monitor_runs=monitor_runs,
+        monitor_interval=monitor_interval,
     )
-    return results
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -279,6 +299,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Max concurrent browser renders via semaphore (default: {DEFAULT_RENDER_WORKERS}).",
     )
     parser.add_argument(
+        "--snapshot-dir",
+        default=None,
+        help="Directory for storing URL snapshots and writing changes.csv.",
+    )
+    parser.add_argument(
+        "--stability-check",
+        action="store_true",
+        help="Fetch each page twice (~1s apart) to detect volatile content.",
+    )
+    parser.add_argument(
+        "--monitor-runs",
+        type=int,
+        default=1,
+        help="Number of monitoring crawl runs over the URLs (default: 1).",
+    )
+    parser.add_argument(
+        "--monitor-interval",
+        type=float,
+        default=0.0,
+        help="Seconds to wait between --monitor-runs passes (default: 0.0).",
+    )
+    parser.add_argument(
         "-w",
         "--workers",
         type=int,
@@ -334,6 +376,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_per_host=args.max_per_host,
         render_mode=args.render,
         render_workers=args.render_workers,
+        snapshot_dir=args.snapshot_dir,
+        stability_check=args.stability_check,
+        monitor_runs=args.monitor_runs,
+        monitor_interval=args.monitor_interval,
     )
     elapsed = time.perf_counter() - start
     print(build_cli_summary(results, elapsed))
