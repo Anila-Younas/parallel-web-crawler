@@ -848,6 +848,23 @@ class _RequestDeadlineError(Exception):
     """Raised when a streaming response exceeds the total per-request deadline."""
 
 
+def _iter_response_chunks(response: requests.Response, chunk_size: int = 16384) -> Iterable[bytes]:
+    """Yield response chunks immediately on arrival when possible (read1), else stream."""
+    raw = getattr(response, "raw", None)
+    if (
+        raw is not None
+        and hasattr(raw, "read1")
+        and not getattr(raw, "chunked", False)
+    ):
+        while True:
+            data = raw.read1(chunk_size, decode_content=True)
+            if not data:
+                break
+            yield data
+        return
+    yield from response.iter_content(chunk_size=chunk_size)
+
+
 def _stream_response_body(
     response: requests.Response,
     *,
@@ -864,7 +881,7 @@ def _stream_response_body(
     bytes_read = 0
     truncated = False
 
-    for chunk in response.iter_content(chunk_size=16384):
+    for chunk in _iter_response_chunks(response, chunk_size=16384):
         if time.monotonic() > deadline:
             raise _RequestDeadlineError("Total per-request deadline exceeded")
         if not chunk:
