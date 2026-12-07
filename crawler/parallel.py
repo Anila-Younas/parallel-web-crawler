@@ -8,7 +8,7 @@ Reference notes:
   and mutates shared state under a lock), each worker thread uses its own
   thread-local requests.Session and returns a single immutable CrawlResult.
   Only the main thread owns the visited set, the BFS frontier, deterministic
-  ordering, and final CSV/JSONL/HTML file writing.
+  ordering, snapshot reads/writes, and final CSV/JSONL/HTML file writing.
 """
 
 from __future__ import annotations
@@ -26,12 +26,15 @@ import requests
 from crawler.common import (
     DEFAULT_DELAY,
     DEFAULT_DEPTH,
+    DEFAULT_MAX_BYTES,
     DEFAULT_MAX_PAGES,
     DEFAULT_MAX_PER_HOST,
     DEFAULT_RETRIES,
+    DEFAULT_SCHEDULE,
     DEFAULT_STABILITY_DELAY,
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
+    SCHEDULE_STRATEGIES,
     CrawlResult,
     HostRateLimiter,
     RobotsPolicyCache,
@@ -39,8 +42,10 @@ from crawler.common import (
     UrlEntry,
     build_cli_summary,
     build_next_bfs_frontier,
+    compute_worker_metrics,
     crawl_url,
     load_urls,
+    order_entries_for_largest_first,
     prepare_bfs_state,
     run_monitored_crawl,
 )
@@ -71,6 +76,9 @@ def crawl_entries_parallel(
     snapshot_hints: dict[str, SnapshotHint] | None = None,
     stability_check: bool = False,
     stability_delay: float = DEFAULT_STABILITY_DELAY,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    schedule: str = DEFAULT_SCHEDULE,
+    size_hints: dict[str, int] | None = None,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
 
@@ -90,6 +98,10 @@ def crawl_entries_parallel(
         raise ValueError("max_per_host must be >= 1")
     if render_mode not in RENDER_MODES:
         raise ValueError(f"Unsupported render_mode {render_mode!r}; expected {RENDER_MODES}")
+    if schedule not in SCHEDULE_STRATEGIES:
+        raise ValueError(
+            f"Unsupported schedule {schedule!r}; expected {SCHEDULE_STRATEGIES}"
+        )
     if not entries:
         return []
 
@@ -128,7 +140,11 @@ def crawl_entries_parallel(
             snapshot_hint=(snapshot_hints.get(entry.url) if snapshot_hints else None),
             stability_check=stability_check,
             stability_delay=stability_delay,
+            max_bytes=max_bytes,
         )
+
+    def _worker_chunk(chunk: Sequence[tuple[int, UrlEntry]]) -> list[tuple[int, CrawlResult]]:
+        return [(idx, _worker(entry)) for idx, entry in chunk]
 
     if max_depth == 0:
         frontier = list(entries)
@@ -148,13 +164,32 @@ def crawl_entries_parallel(
                 if not frontier:
                     break
                 ordered_level: list[CrawlResult | None] = [None] * len(frontier)
-                future_to_index = {
-                    executor.submit(_worker, entry): idx
-                    for idx, entry in enumerate(frontier)
-                }
-                for future in as_completed(future_to_index):
-                    record = future.result()
-                    ordered_level[future_to_index[future]] = record
+
+                if schedule == "static-chunks":
+                    num_chunks = min(max_workers, len(frontier))
+                    indexed = list(enumerate(frontier))
+                    chunks = [indexed[i::num_chunks] for i in range(num_chunks)]
+                    chunk_futures = [executor.submit(_worker_chunk, ch) for ch in chunks]
+                    for future in as_completed(chunk_futures):
+                        for idx, record in future.result():
+                            ordered_level[idx] = record
+                else:
+                    if schedule == "largest-first":
+                        submission_pairs = order_entries_for_largest_first(
+                            frontier,
+                            snapshot_hints=snapshot_hints,
+                            size_hints=size_hints,
+                        )
+                    else:
+                        submission_pairs = list(enumerate(frontier))
+
+                    future_to_index = {
+                        executor.submit(_worker, entry): orig_idx
+                        for orig_idx, entry in submission_pairs
+                    }
+                    for future in as_completed(future_to_index):
+                        record = future.result()
+                        ordered_level[future_to_index[future]] = record
 
                 level_results = [r for r in ordered_level if r is not None]
                 all_results.extend(level_results)
@@ -206,6 +241,9 @@ def crawl_parallel(
     stability_delay: float = DEFAULT_STABILITY_DELAY,
     monitor_runs: int = 1,
     monitor_interval: float = 0.0,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    schedule: str = DEFAULT_SCHEDULE,
+    size_hints: dict[str, int] | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
     entries = load_urls(input_path)
@@ -229,6 +267,9 @@ def crawl_parallel(
             snapshot_hints=hints,
             stability_check=stability_check,
             stability_delay=stability_delay,
+            max_bytes=max_bytes,
+            schedule=schedule,
+            size_hints=size_hints,
         ),
         output_path,
         snapshot_dir=snapshot_dir,
@@ -321,6 +362,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Seconds to wait between --monitor-runs passes (default: 0.0).",
     )
     parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_BYTES,
+        help=f"Maximum response bytes streamed per page (default: {DEFAULT_MAX_BYTES}).",
+    )
+    parser.add_argument(
+        "--schedule",
+        choices=list(SCHEDULE_STRATEGIES),
+        default=DEFAULT_SCHEDULE,
+        help=f"Worker scheduling strategy (default: {DEFAULT_SCHEDULE}).",
+    )
+    parser.add_argument(
         "-w",
         "--workers",
         type=int,
@@ -380,9 +433,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         stability_check=args.stability_check,
         monitor_runs=args.monitor_runs,
         monitor_interval=args.monitor_interval,
+        max_bytes=args.max_bytes,
+        schedule=args.schedule,
     )
     elapsed = time.perf_counter() - start
+    metrics = compute_worker_metrics(results, elapsed, args.workers)
     print(build_cli_summary(results, elapsed))
+    print(
+        f"Worker metrics ({args.schedule}, p={args.workers}): "
+        f"utilization={metrics['utilization']:.1%}, imbalance={metrics['imbalance']:.2f}x"
+    )
     return 0
 
 

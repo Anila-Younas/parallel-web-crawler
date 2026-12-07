@@ -16,6 +16,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import statistics
 import threading
 import time
 from dataclasses import dataclass, field
@@ -82,6 +83,9 @@ DEFAULT_DEPTH: int = 0
 DEFAULT_MAX_PAGES: int = 200
 DEFAULT_MAX_PER_HOST: int = 50
 DEFAULT_STABILITY_DELAY: float = 1.0
+DEFAULT_MAX_BYTES: int = 2 * 1024 * 1024  # 2 MiB
+DEFAULT_SCHEDULE: str = "dynamic"
+SCHEDULE_STRATEGIES: tuple[str, ...] = ("static-chunks", "dynamic", "largest-first")
 DEFAULT_USER_AGENT: str = "CSC440ParallelCrawler/1.0"
 HTML_CONTENT_TYPES: frozenset[str] = frozenset({"text/html", "application/xhtml+xml"})
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
@@ -840,6 +844,50 @@ def _error_result(
     )
 
 
+class _RequestDeadlineError(Exception):
+    """Raised when a streaming response exceeds the total per-request deadline."""
+
+
+def _stream_response_body(
+    response: requests.Response,
+    *,
+    max_bytes: int,
+    deadline: float,
+) -> tuple[bytes, bool, int]:
+    """Read a streamed response up to max_bytes while enforcing a total deadline."""
+    raw_cl = response.headers.get("Content-Length", "")
+    declared_len = -1
+    if raw_cl.strip().isdigit():
+        declared_len = int(raw_cl.strip())
+
+    chunks: list[bytes] = []
+    bytes_read = 0
+    truncated = False
+
+    for chunk in response.iter_content(chunk_size=16384):
+        if time.monotonic() > deadline:
+            raise _RequestDeadlineError("Total per-request deadline exceeded")
+        if not chunk:
+            continue
+        if bytes_read >= max_bytes:
+            truncated = True
+            break
+        remaining = max_bytes - bytes_read
+        if len(chunk) > remaining:
+            chunks.append(chunk[:remaining])
+            bytes_read += remaining
+            truncated = True
+            break
+        chunks.append(chunk)
+        bytes_read += len(chunk)
+
+    if time.monotonic() > deadline and not truncated:
+        raise _RequestDeadlineError("Total per-request deadline exceeded")
+
+    page_size_bytes = max(bytes_read, declared_len) if declared_len >= 0 else bytes_read
+    return b"".join(chunks), truncated, page_size_bytes
+
+
 def crawl_url(
     entry: UrlEntry,
     *,
@@ -857,15 +905,19 @@ def crawl_url(
     snapshot_hint: SnapshotHint | None = None,
     stability_check: bool = False,
     stability_delay: float = DEFAULT_STABILITY_DELAY,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> CrawlResult:
     """Fetch a single URL and extract full page metadata without following links.
 
-    Handles invalid URLs, robots.txt disallowances, timeouts, connection errors,
-    HTTP error codes, non-HTML responses, optional JS rendering, conditional GET
-    (If-None-Match / If-Modified-Since), and stability checks gracefully.
+    Streams responses up to max_bytes while enforcing a total per-request
+    deadline (timeout), handling invalid URLs, robots.txt disallowances,
+    errors, non-HTML responses, optional JS rendering, conditional GET, and
+    stability checks gracefully.
     """
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be >= 1")
     if render_mode not in RENDER_MODES:
         raise ValueError(f"Unsupported render_mode {render_mode!r}; expected {RENDER_MODES}")
 
@@ -906,15 +958,87 @@ def crawl_url(
             active_limiter.wait_for_host(host_key, effective_delay)
 
             fetch_start = time.perf_counter()
+            request_deadline = time.monotonic() + timeout
+            raw_bytes = b""
+            truncated = False
+            page_size_bytes = 0
+            status_code = 0
+            final_url = entry.url
+            mime_type = ""
+            resp_etag = ""
+            resp_last_mod = ""
+            encoding = "utf-8"
+            reason_phrase = ""
+            should_retry = False
+
             try:
-                response = active_session.get(
+                with active_session.get(
                     entry.url,
                     timeout=timeout,
                     headers=req_headers,
                     proxies=_proxies_for_url(entry.url),
-                )
+                    stream=True,
+                ) as response:
+                    status_code = response.status_code
+                    if status_code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                        should_retry = True
+                    else:
+                        resp_etag = response.headers.get("ETag", "")
+                        resp_last_mod = response.headers.get("Last-Modified", "")
+                        final_url = response.url or entry.url
+                        raw_content_type = response.headers.get("Content-Type", "")
+                        mime_type = raw_content_type.split(";", 1)[0].strip().lower()
+                        encoding = response.encoding or "utf-8"
+                        reason_phrase = response.reason or ""
+
+                        if status_code == 304 and snapshot_hint is not None:
+                            fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
+                            return CrawlResult(
+                                id=entry.id,
+                                url=entry.url,
+                                title=snapshot_hint.title,
+                                status=304,
+                                link_count=snapshot_hint.link_count,
+                                fetch_duration=time.perf_counter() - start,
+                                error="",
+                                final_url=snapshot_hint.final_url or entry.url,
+                                content_type=snapshot_hint.content_type,
+                                meta_description=snapshot_hint.meta_description,
+                                canonical_url=snapshot_hint.canonical_url,
+                                html_lang=snapshot_hint.html_lang,
+                                text=snapshot_hint.text,
+                                word_count=snapshot_hint.word_count,
+                                page_size_bytes=snapshot_hint.page_size_bytes,
+                                truncated=False,
+                                content_hash=snapshot_hint.content_hash,
+                                page_type=snapshot_hint.page_type,
+                                fetch_ms=fetch_ms,
+                                parse_ms=0.0,
+                                worker=threading.current_thread().name,
+                                crawled_at=_utc_now_iso(),
+                                depth=entry.depth,
+                                parent_url=entry.parent_url,
+                                etag=resp_etag or snapshot_hint.etag,
+                                last_modified=resp_last_mod or snapshot_hint.last_modified,
+                                change_status="unchanged",
+                                volatile=False,
+                            )
+
+                        if status_code < 400 and (
+                            not mime_type or mime_type in HTML_CONTENT_TYPES
+                        ):
+                            raw_bytes, truncated, page_size_bytes = _stream_response_body(
+                                response,
+                                max_bytes=max_bytes,
+                                deadline=request_deadline,
+                            )
+                        else:
+                            raw_cl = response.headers.get("Content-Length", "")
+                            if raw_cl.strip().isdigit():
+                                page_size_bytes = int(raw_cl.strip())
+
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
-            except requests.Timeout:
+            except (requests.Timeout, _RequestDeadlineError):
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
                 if attempt + 1 < attempts:
                     time.sleep(0.1 * (attempt + 1))
@@ -945,54 +1069,12 @@ def crawl_url(
                     fetch_ms=fetch_ms,
                 )
 
-            status_code = response.status_code
-            if status_code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+            if should_retry:
                 time.sleep(0.1 * (attempt + 1))
                 continue
 
-            resp_etag = response.headers.get("ETag", "")
-            resp_last_mod = response.headers.get("Last-Modified", "")
-
-            if status_code == 304 and snapshot_hint is not None:
-                return CrawlResult(
-                    id=entry.id,
-                    url=entry.url,
-                    title=snapshot_hint.title,
-                    status=304,
-                    link_count=snapshot_hint.link_count,
-                    fetch_duration=time.perf_counter() - start,
-                    error="",
-                    final_url=snapshot_hint.final_url or entry.url,
-                    content_type=snapshot_hint.content_type,
-                    meta_description=snapshot_hint.meta_description,
-                    canonical_url=snapshot_hint.canonical_url,
-                    html_lang=snapshot_hint.html_lang,
-                    text=snapshot_hint.text,
-                    word_count=snapshot_hint.word_count,
-                    page_size_bytes=snapshot_hint.page_size_bytes,
-                    truncated=False,
-                    content_hash=snapshot_hint.content_hash,
-                    page_type=snapshot_hint.page_type,
-                    fetch_ms=fetch_ms,
-                    parse_ms=0.0,
-                    worker=threading.current_thread().name,
-                    crawled_at=_utc_now_iso(),
-                    depth=entry.depth,
-                    parent_url=entry.parent_url,
-                    etag=resp_etag or snapshot_hint.etag,
-                    last_modified=resp_last_mod or snapshot_hint.last_modified,
-                    change_status="unchanged",
-                    volatile=False,
-                )
-
-            final_url = response.url or entry.url
-            raw_content_type = response.headers.get("Content-Type", "")
-            mime_type = raw_content_type.split(";", 1)[0].strip().lower()
-            raw_bytes = response.content or b""
-            page_size_bytes = len(raw_bytes)
-
             if status_code >= 400:
-                reason = f" {response.reason}" if response.reason else ""
+                reason = f" {reason_phrase}" if reason_phrase else ""
                 return _error_result(
                     entry,
                     start=start,
@@ -1023,7 +1105,6 @@ def crawl_url(
 
             raw_html: str | None = None
             if save_html:
-                encoding = response.encoding or "utf-8"
                 raw_html = raw_bytes.decode(encoding, errors="replace")
 
             should_render = render_mode == "always" or (
@@ -1067,19 +1148,28 @@ def crawl_url(
                     time.sleep(stability_delay)
                 active_limiter.wait_for_host(host_key, effective_delay)
                 try:
-                    second_resp = active_session.get(
+                    second_deadline = time.monotonic() + timeout
+                    with active_session.get(
                         entry.url,
                         timeout=timeout,
                         headers={"User-Agent": user_agent},
                         proxies=_proxies_for_url(entry.url),
-                    )
-                    if second_resp.status_code < 400:
-                        second_extracted = extract_full_page_data(
-                            second_resp.content or b"",
-                            base_url=second_resp.url or final_url,
-                        )
-                        volatile = second_extracted.content_hash != extracted.content_hash
-                except requests.RequestException:
+                        stream=True,
+                    ) as second_resp:
+                        if second_resp.status_code < 400:
+                            second_bytes, _, _ = _stream_response_body(
+                                second_resp,
+                                max_bytes=max_bytes,
+                                deadline=second_deadline,
+                            )
+                            second_extracted = extract_full_page_data(
+                                second_bytes,
+                                base_url=second_resp.url or final_url,
+                            )
+                            volatile = (
+                                second_extracted.content_hash != extracted.content_hash
+                            )
+                except (requests.RequestException, _RequestDeadlineError):
                     pass
 
             return CrawlResult(
@@ -1103,7 +1193,7 @@ def crawl_url(
                 links=extracted.links,
                 images=extracted.images,
                 page_size_bytes=page_size_bytes,
-                truncated=False,
+                truncated=truncated,
                 content_hash=extracted.content_hash,
                 page_type=page_type,
                 fetch_ms=fetch_ms,
@@ -1253,12 +1343,76 @@ def run_monitored_crawl(
     return final_results
 
 
+def order_entries_for_largest_first(
+    entries: Sequence[UrlEntry],
+    *,
+    snapshot_hints: dict[str, SnapshotHint] | None = None,
+    size_hints: dict[str, int] | None = None,
+) -> list[tuple[int, UrlEntry]]:
+    """Return (original_index, entry) sorted descending by known size (LPT)."""
+    known_sizes: dict[int, int] = {}
+    for idx, entry in enumerate(entries):
+        size: int | None = None
+        if size_hints is not None and entry.url in size_hints:
+            size = size_hints[entry.url]
+        elif snapshot_hints is not None and entry.url in snapshot_hints:
+            size = snapshot_hints[entry.url].page_size_bytes
+        if size is not None and size > 0:
+            known_sizes[idx] = size
+
+    default_mid_size = statistics.median(known_sizes.values()) if known_sizes else 0.0
+    indexed = list(enumerate(entries))
+    indexed.sort(
+        key=lambda pair: (-(known_sizes.get(pair[0], default_mid_size)), pair[0])
+    )
+    return indexed
+
+
+def compute_worker_metrics(
+    results: Sequence[CrawlResult],
+    wall_seconds: float,
+    max_workers: int,
+) -> dict[str, Any]:
+    """Compute per-worker busy times, utilization, and load imbalance on the main thread."""
+    busy_by_worker: dict[str, float] = {}
+    for record in results:
+        name = record.worker or "MainThread"
+        busy_by_worker[name] = busy_by_worker.get(name, 0.0) + max(0.0, record.fetch_duration)
+
+    pool_slots = max(1, min(max_workers, len(results))) if results else max(1, max_workers)
+    busy_values = list(busy_by_worker.values())
+    while len(busy_values) < pool_slots:
+        busy_values.append(0.0)
+
+    total_busy = sum(busy_values)
+    mean_busy = total_busy / len(busy_values) if busy_values else 0.0
+    max_busy = max(busy_values) if busy_values else 0.0
+    utilization = (total_busy / (pool_slots * wall_seconds)) if wall_seconds > 0 else 0.0
+    utilization = min(1.0, max(0.0, utilization))
+    imbalance = (max_busy / mean_busy) if mean_busy > 0 else 1.0
+
+    return {
+        "workers": max_workers,
+        "pool_slots": pool_slots,
+        "wall_s": round(wall_seconds, 6),
+        "total_busy_s": round(total_busy, 6),
+        "mean_busy_s": round(mean_busy, 6),
+        "max_busy_s": round(max_busy, 6),
+        "utilization": round(utilization, 4),
+        "imbalance": round(imbalance, 4),
+        "per_worker_busy_s": {k: round(v, 4) for k, v in sorted(busy_by_worker.items())},
+    }
+
+
 def build_cli_summary(results: Sequence[CrawlResult], elapsed: float) -> str:
     """Format a concise summary of a completed crawl run."""
     total = len(results)
     succeeded = sum(1 for item in results if not item.error)
     failed = total - succeeded
+    total_fetch_ms = sum(item.fetch_ms for item in results)
+    total_parse_ms = sum(item.parse_ms for item in results)
     return (
         f"Crawled {total} URL(s) in {elapsed:.3f}s "
-        f"({succeeded} succeeded, {failed} failed)"
+        f"({succeeded} succeeded, {failed} failed; "
+        f"sum fetch={total_fetch_ms:.1f}ms, sum parse={total_parse_ms:.1f}ms)"
     )

@@ -19,6 +19,7 @@ import requests
 from crawler.common import (
     DEFAULT_DELAY,
     DEFAULT_DEPTH,
+    DEFAULT_MAX_BYTES,
     DEFAULT_MAX_PAGES,
     DEFAULT_MAX_PER_HOST,
     DEFAULT_RETRIES,
@@ -63,6 +64,7 @@ def crawl_entries_sequential(
     snapshot_hints: dict[str, SnapshotHint] | None = None,
     stability_check: bool = False,
     stability_delay: float = DEFAULT_STABILITY_DELAY,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> list[CrawlResult]:
     """Crawl URL entries sequentially, optionally expanding links via level-by-level BFS."""
     if max_depth < 0:
@@ -118,6 +120,7 @@ def crawl_entries_sequential(
                     ),
                     stability_check=stability_check,
                     stability_delay=stability_delay,
+                    max_bytes=max_bytes,
                 )
                 level_results.append(record)
 
@@ -165,6 +168,7 @@ def crawl_sequential(
     stability_delay: float = DEFAULT_STABILITY_DELAY,
     monitor_runs: int = 1,
     monitor_interval: float = 0.0,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl sequentially (optionally BFS/monitored), and write outputs."""
     entries = load_urls(input_path)
@@ -187,6 +191,7 @@ def crawl_sequential(
             snapshot_hints=hints,
             stability_check=stability_check,
             stability_delay=stability_delay,
+            max_bytes=max_bytes,
         ),
         output_path,
         snapshot_dir=snapshot_dir,
@@ -279,6 +284,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Seconds to wait between --monitor-runs passes (default: 0.0).",
     )
     parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_BYTES,
+        help=f"Maximum response bytes streamed per page (default: {DEFAULT_MAX_BYTES}).",
+    )
+    parser.add_argument(
         "-t",
         "--timeout",
         type=float,
@@ -330,6 +341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stability_check=args.stability_check,
         monitor_runs=args.monitor_runs,
         monitor_interval=args.monitor_interval,
+        max_bytes=args.max_bytes,
     )
     elapsed = time.perf_counter() - start
     print(build_cli_summary(results, elapsed))
