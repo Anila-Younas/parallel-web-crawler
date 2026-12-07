@@ -15,6 +15,7 @@ import csv
 import hashlib
 import importlib.util
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -26,6 +27,13 @@ from urllib.robotparser import RobotFileParser
 
 import requests
 from bs4 import BeautifulSoup
+
+from crawler.render import (
+    DEFAULT_RENDER_MODE,
+    DEFAULT_RENDER_WORKERS,
+    RENDER_MODES,
+    RenderManager,
+)
 
 CSV_FIELDNAMES: tuple[str, ...] = (
     "id",
@@ -168,6 +176,8 @@ class ExtractedPageData:
     links: tuple[dict[str, Any], ...] = ()
     images: tuple[dict[str, str], ...] = ()
     content_hash: str = ""
+    page_type: str = "static"
+    has_embedded_state: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,12 +571,88 @@ class HostRateLimiter:
             time.sleep(sleep_duration)
 
 
+_INITIAL_STATE_RE = re.compile(
+    r"window\.__INITIAL_STATE__\s*=\s*", re.IGNORECASE
+)
+_APP_ROOT_IDS: frozenset[str] = frozenset({"root", "app", "__next", "__nuxt"})
+_SKIP_EMBEDDED_KEYS: frozenset[str] = frozenset(
+    {"__typename", "buildid", "assetprefix", "nonce", "csrftoken"}
+)
+
+
+def _collect_json_strings(node: Any, out: list[str]) -> None:
+    """Recursively collect meaningful human-readable strings from JSON state."""
+    if isinstance(node, str):
+        cleaned = _normalize_whitespace(node)
+        if cleaned and not cleaned.startswith(("http://", "https://", "/")):
+            out.append(cleaned)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_json_strings(item, out)
+    elif isinstance(node, dict):
+        for key, val in node.items():
+            if isinstance(key, str) and key.lower() in _SKIP_EMBEDDED_KEYS:
+                continue
+            _collect_json_strings(val, out)
+
+
+def extract_embedded_state_text(soup: BeautifulSoup) -> str:
+    """Extract readable text from JSON-LD, __NEXT_DATA__, or window.__INITIAL_STATE__."""
+    snippets: list[str] = []
+    decoder = json.JSONDecoder()
+
+    for script in soup.find_all("script"):
+        raw = script.string if script.string is not None else script.get_text()
+        if not raw or not raw.strip():
+            continue
+        text = raw.strip()
+        script_id = (script.get("id") or "").strip()
+        script_type = (script.get("type") or "").strip().lower()
+
+        if script_id == "__NEXT_DATA__" or script_type == "application/ld+json":
+            try:
+                parsed = json.loads(text)
+                _collect_json_strings(parsed, snippets)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            continue
+
+        match = _INITIAL_STATE_RE.search(text)
+        if match is not None:
+            try:
+                parsed, _ = decoder.raw_decode(text, match.end())
+                _collect_json_strings(parsed, snippets)
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+    return _normalize_whitespace(" ".join(snippets))
+
+
+def detect_dynamic_suspected(soup: BeautifulSoup, visible_text: str) -> bool:
+    """Flag dynamic_suspected when visible text is short and JS/SPA indicators exist."""
+    if len(visible_text) >= 200:
+        return False
+
+    has_scripts = soup.find("script") is not None
+    has_empty_app_root = any(
+        (el := soup.find(id=root_id)) is not None
+        and not _normalize_whitespace(el.get_text(" ", strip=True))
+        for root_id in _APP_ROOT_IDS
+    )
+    noscript_js = any(
+        "enable javascript" in tag.get_text(" ", strip=True).lower()
+        for tag in soup.find_all("noscript")
+    )
+    body_js = "enable javascript" in visible_text.lower()
+    return has_scripts or has_empty_app_root or noscript_js or body_js
+
+
 def extract_full_page_data(
     html: str | bytes,
     *,
     base_url: str = "",
 ) -> ExtractedPageData:
-    """Extract metadata, headings, normalized text, links, and images from HTML."""
+    """Extract metadata, headings, normalized text, links, images, and page type."""
     soup = BeautifulSoup(html, BS4_PARSER)
 
     title = ""
@@ -656,11 +742,22 @@ def extract_full_page_data(
         if src or alt:
             extracted_images.append({"src": src, "alt": alt})
 
-    # Remove non-visible script/style/noscript tags before extracting visible text.
-    for hidden in soup(["script", "style", "noscript"]):
-        hidden.decompose()
+    embedded_text = extract_embedded_state_text(soup)
+    has_embedded_state = bool(embedded_text)
 
-    visible_text = _normalize_whitespace(soup.get_text(" ", strip=True))
+    # Check raw DOM indicators before removing script/noscript tags.
+    soup_copy_for_text = BeautifulSoup(str(soup), BS4_PARSER)
+    for hidden in soup_copy_for_text(["script", "style", "noscript"]):
+        hidden.decompose()
+    raw_visible_text = _normalize_whitespace(soup_copy_for_text.get_text(" ", strip=True))
+
+    dynamic_suspected = detect_dynamic_suspected(soup, raw_visible_text)
+    page_type = "dynamic_suspected" if dynamic_suspected else "static"
+
+    visible_text = raw_visible_text
+    if embedded_text:
+        visible_text = _normalize_whitespace(f"{raw_visible_text} {embedded_text}")
+
     word_count = len(visible_text.split()) if visible_text else 0
     content_hash = compute_sha256(visible_text)
 
@@ -678,6 +775,8 @@ def extract_full_page_data(
         links=tuple(extracted_links),
         images=tuple(extracted_images),
         content_hash=content_hash,
+        page_type=page_type,
+        has_embedded_state=has_embedded_state,
     )
 
 
@@ -730,15 +829,18 @@ def crawl_url(
     rate_limiter: HostRateLimiter | None = None,
     user_agent: str = DEFAULT_USER_AGENT,
     save_html: bool = False,
+    render_mode: str = DEFAULT_RENDER_MODE,
+    render_manager: RenderManager | None = None,
 ) -> CrawlResult:
     """Fetch a single URL and extract full page metadata without following links.
 
     Handles invalid URLs, robots.txt disallowances, timeouts, connection errors,
-    HTTP error codes, and non-HTML responses gracefully by returning a populated
-    CrawlResult with a descriptive error message.
+    HTTP error codes, non-HTML responses, and optional JS rendering gracefully.
     """
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
+    if render_mode not in RENDER_MODES:
+        raise ValueError(f"Unsupported render_mode {render_mode!r}; expected {RENDER_MODES}")
 
     start = time.perf_counter()
 
@@ -848,11 +950,48 @@ def crawl_url(
             parse_start = time.perf_counter()
             extracted = extract_full_page_data(raw_bytes, base_url=final_url)
             parse_ms = (time.perf_counter() - parse_start) * 1000.0
+            page_type = extracted.page_type
 
             raw_html: str | None = None
             if save_html:
                 encoding = response.encoding or "utf-8"
                 raw_html = raw_bytes.decode(encoding, errors="replace")
+
+            should_render = render_mode == "always" or (
+                render_mode == "auto"
+                and extracted.page_type == "dynamic_suspected"
+                and not extracted.has_embedded_state
+            )
+            if should_render:
+                owns_rm = render_manager is None
+                active_rm = (
+                    render_manager
+                    if render_manager is not None
+                    else RenderManager(DEFAULT_RENDER_WORKERS)
+                )
+                try:
+                    rendered = active_rm.render_url(final_url, timeout=timeout)
+                    if rendered is not None:
+                        rendered_html, rendered_url = rendered
+                        final_url = rendered_url or final_url
+                        reparse_start = time.perf_counter()
+                        extracted = extract_full_page_data(
+                            rendered_html, base_url=final_url
+                        )
+                        parse_ms += (time.perf_counter() - reparse_start) * 1000.0
+                        page_type = "dynamic_rendered"
+                        page_size_bytes = max(
+                            page_size_bytes,
+                            len(rendered_html.encode("utf-8", errors="replace")),
+                        )
+                        if save_html:
+                            raw_html = rendered_html
+                except Exception:
+                    # Keep the static/dynamic_suspected extraction if browser render fails.
+                    pass
+                finally:
+                    if owns_rm:
+                        active_rm.close()
 
             return CrawlResult(
                 id=entry.id,
@@ -877,7 +1016,7 @@ def crawl_url(
                 page_size_bytes=page_size_bytes,
                 truncated=False,
                 content_hash=extracted.content_hash,
-                page_type="static",
+                page_type=page_type,
                 fetch_ms=fetch_ms,
                 parse_ms=parse_ms,
                 worker=threading.current_thread().name,

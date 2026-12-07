@@ -42,6 +42,12 @@ from crawler.common import (
     prepare_bfs_state,
     write_crawl_outputs,
 )
+from crawler.render import (
+    DEFAULT_RENDER_MODE,
+    DEFAULT_RENDER_WORKERS,
+    RENDER_MODES,
+    RenderManager,
+)
 
 
 def crawl_entries_parallel(
@@ -58,6 +64,8 @@ def crawl_entries_parallel(
     max_pages: int = DEFAULT_MAX_PAGES,
     same_domain: bool = True,
     max_per_host: int = DEFAULT_MAX_PER_HOST,
+    render_mode: str = DEFAULT_RENDER_MODE,
+    render_workers: int = DEFAULT_RENDER_WORKERS,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
 
@@ -75,11 +83,14 @@ def crawl_entries_parallel(
         raise ValueError("max_pages must be >= 1")
     if max_per_host < 1:
         raise ValueError("max_per_host must be >= 1")
+    if render_mode not in RENDER_MODES:
+        raise ValueError(f"Unsupported render_mode {render_mode!r}; expected {RENDER_MODES}")
     if not entries:
         return []
 
     robots_cache = RobotsPolicyCache(user_agent=user_agent)
     rate_limiter = HostRateLimiter()
+    render_manager = RenderManager(render_workers=render_workers)
 
     thread_local = threading.local()
     sessions_lock = threading.Lock()
@@ -107,6 +118,8 @@ def crawl_entries_parallel(
             rate_limiter=rate_limiter,
             user_agent=user_agent,
             save_html=save_html,
+            render_mode=render_mode,
+            render_manager=render_manager,
         )
 
     if max_depth == 0:
@@ -153,6 +166,7 @@ def crawl_entries_parallel(
                     max_per_host=max_per_host,
                 )
     finally:
+        render_manager.close()
         for session in created_sessions:
             session.close()
 
@@ -176,6 +190,8 @@ def crawl_parallel(
     max_pages: int = DEFAULT_MAX_PAGES,
     same_domain: bool = True,
     max_per_host: int = DEFAULT_MAX_PER_HOST,
+    render_mode: str = DEFAULT_RENDER_MODE,
+    render_workers: int = DEFAULT_RENDER_WORKERS,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS), and write outputs."""
     entries = load_urls(input_path)
@@ -192,6 +208,8 @@ def crawl_parallel(
         max_pages=max_pages,
         same_domain=same_domain,
         max_per_host=max_per_host,
+        render_mode=render_mode,
+        render_workers=render_workers,
     )
     write_crawl_outputs(
         output_path,
@@ -249,6 +267,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Maximum URLs queued per host in BFS mode (default: {DEFAULT_MAX_PER_HOST}).",
     )
     parser.add_argument(
+        "--render",
+        choices=list(RENDER_MODES),
+        default=DEFAULT_RENDER_MODE,
+        help=f"Playwright JS rendering fallback mode (default: {DEFAULT_RENDER_MODE}).",
+    )
+    parser.add_argument(
+        "--render-workers",
+        type=int,
+        default=DEFAULT_RENDER_WORKERS,
+        help=f"Max concurrent browser renders via semaphore (default: {DEFAULT_RENDER_WORKERS}).",
+    )
+    parser.add_argument(
         "-w",
         "--workers",
         type=int,
@@ -302,6 +332,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_pages=args.max_pages,
         same_domain=args.same_domain,
         max_per_host=args.max_per_host,
+        render_mode=args.render,
+        render_workers=args.render_workers,
     )
     elapsed = time.perf_counter() - start
     print(build_cli_summary(results, elapsed))

@@ -35,6 +35,12 @@ from crawler.common import (
     prepare_bfs_state,
     write_crawl_outputs,
 )
+from crawler.render import (
+    DEFAULT_RENDER_MODE,
+    DEFAULT_RENDER_WORKERS,
+    RENDER_MODES,
+    RenderManager,
+)
 
 
 def crawl_entries_sequential(
@@ -50,6 +56,8 @@ def crawl_entries_sequential(
     max_pages: int = DEFAULT_MAX_PAGES,
     same_domain: bool = True,
     max_per_host: int = DEFAULT_MAX_PER_HOST,
+    render_mode: str = DEFAULT_RENDER_MODE,
+    render_workers: int = DEFAULT_RENDER_WORKERS,
 ) -> list[CrawlResult]:
     """Crawl URL entries sequentially, optionally expanding links via level-by-level BFS."""
     if max_depth < 0:
@@ -58,6 +66,8 @@ def crawl_entries_sequential(
         raise ValueError("max_pages must be >= 1")
     if max_per_host < 1:
         raise ValueError("max_per_host must be >= 1")
+    if render_mode not in RENDER_MODES:
+        raise ValueError(f"Unsupported render_mode {render_mode!r}; expected {RENDER_MODES}")
     if not entries:
         return []
 
@@ -76,7 +86,10 @@ def crawl_entries_sequential(
 
     all_results: list[CrawlResult] = []
 
-    with requests.Session() as session:
+    with (
+        requests.Session() as session,
+        RenderManager(render_workers=render_workers) as render_manager,
+    ):
         for depth in range(max_depth + 1):
             if not frontier:
                 break
@@ -93,6 +106,8 @@ def crawl_entries_sequential(
                     rate_limiter=rate_limiter,
                     user_agent=user_agent,
                     save_html=save_html,
+                    render_mode=render_mode,
+                    render_manager=render_manager,
                 )
                 level_results.append(record)
 
@@ -132,6 +147,8 @@ def crawl_sequential(
     max_pages: int = DEFAULT_MAX_PAGES,
     same_domain: bool = True,
     max_per_host: int = DEFAULT_MAX_PER_HOST,
+    render_mode: str = DEFAULT_RENDER_MODE,
+    render_workers: int = DEFAULT_RENDER_WORKERS,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl sequentially (optionally BFS), and write outputs."""
     entries = load_urls(input_path)
@@ -147,6 +164,8 @@ def crawl_sequential(
         max_pages=max_pages,
         same_domain=same_domain,
         max_per_host=max_per_host,
+        render_mode=render_mode,
+        render_workers=render_workers,
     )
     write_crawl_outputs(
         output_path,
@@ -204,6 +223,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Maximum URLs queued per host in BFS mode (default: {DEFAULT_MAX_PER_HOST}).",
     )
     parser.add_argument(
+        "--render",
+        choices=list(RENDER_MODES),
+        default=DEFAULT_RENDER_MODE,
+        help=f"Playwright JS rendering fallback mode (default: {DEFAULT_RENDER_MODE}).",
+    )
+    parser.add_argument(
+        "--render-workers",
+        type=int,
+        default=DEFAULT_RENDER_WORKERS,
+        help=f"Max concurrent browser renders via semaphore (default: {DEFAULT_RENDER_WORKERS}).",
+    )
+    parser.add_argument(
         "-t",
         "--timeout",
         type=float,
@@ -249,6 +280,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_pages=args.max_pages,
         same_domain=args.same_domain,
         max_per_host=args.max_per_host,
+        render_mode=args.render,
+        render_workers=args.render_workers,
     )
     elapsed = time.perf_counter() - start
     print(build_cli_summary(results, elapsed))

@@ -1,0 +1,5 @@
+# Optional browser-rendering dependency for --render auto/always.
+# Install with:
+#   pip install -r requirements-render.txt
+#   playwright install chromium
+playwright>=1.48.0
