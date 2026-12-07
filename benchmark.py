@@ -39,7 +39,10 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from crawler.common import (  # noqa: E402
     DEFAULT_DELAY,
+    DEFAULT_MAX_BYTES,
+    SCHEDULE_STRATEGIES,
     UrlEntry,
+    compute_worker_metrics,
     load_urls,
     write_results_csv,
 )
@@ -55,6 +58,8 @@ DEFAULT_HOST_COUNT: int = 10
 DEFAULT_LOCAL_TIMEOUT: float = 5.0
 DEFAULT_LIVE_TIMEOUT: float = 10.0
 DEFAULT_LOCAL_DELAY: float = 0.01
+SCENARIOS: tuple[str, ...] = ("uniform", "uneven")
+UNEVEN_MAX_BYTES: int = 5 * 1024 * 1024
 
 
 def get_cpu_name() -> str:
@@ -176,8 +181,16 @@ class LocalBenchmarkCluster:
         ]
 
 
-def default_output_paths(mode: str) -> tuple[Path, Path, Path]:
-    """Return (csv_path, info_path, plot_path) for the given benchmark mode."""
+def default_output_paths(
+    mode: str, scenario: str = "uniform"
+) -> tuple[Path, Path, Path]:
+    """Return (csv_path, info_path, plot_path) for the given mode and scenario."""
+    if scenario == "uneven":
+        return (
+            Path("benchmark_uneven_results.csv"),
+            Path("benchmark_uneven_system_info.json"),
+            Path("benchmark_uneven_plot.png"),
+        )
     if mode == "live":
         return (
             Path("benchmark_live_results.csv"),
@@ -189,6 +202,129 @@ def default_output_paths(mode: str) -> tuple[Path, Path, Path]:
         Path("benchmark_system_info.json"),
         Path("benchmark_plot.png"),
     )
+
+
+def _build_uneven_payloads() -> dict[str, bytes]:
+    """Pre-build realistic ~5 KB, ~200 KB, and ~3 MB HTML payloads in memory once."""
+    small_p = b"<p>Compact static article paragraph for fast crawl latency baseline.</p>"
+    small_body = (
+        b"<!doctype html><html><head><title>Small Page</title></head><body>"
+        b"<h1>Small</h1>"
+        + (small_p * 65)
+        + b"<a href='/a'>A</a><a href='/b'>B</a></body></html>"
+    )
+
+    med_p = b"<p>" + (b"Medium payload HTML content block for parser timing. " * 12) + b"</p>"
+    med_body = (
+        b"<!doctype html><html><head><title>Medium Page</title></head><body>"
+        b"<h1>Medium</h1>"
+        + (med_p * 320)
+        + b"<a href='/a'>A</a><a href='/b'>B</a></body></html>"
+    )
+
+    big_p = b"<p>" + (b"Large payload HTML block simulating rich documentation page. " * 20) + b"</p>"
+    big_body = (
+        b"<!doctype html><html><head><title>Large Page</title></head><body>"
+        b"<h1>Large</h1>"
+        + (big_p * 2550)
+        + b"<a href='/a'>A</a><a href='/b'>B</a></body></html>"
+    )
+    return {"small": small_body, "medium": med_body, "big": big_body}
+
+
+def _make_uneven_handler(payloads: dict[str, bytes]) -> type[BaseHTTPRequestHandler]:
+    class UnevenHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/robots.txt":
+                body = b"User-agent: *\nAllow: /\n"
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    pass
+                return
+
+            if self.path.startswith("/big/"):
+                body = payloads["big"]
+                chunk_size = 65536
+                chunk_delay = 0.015  # ~4.3 MB/s throttled bandwidth
+            elif self.path.startswith("/medium/"):
+                body = payloads["medium"]
+                chunk_size = 32768
+                chunk_delay = 0.010  # ~3.2 MB/s throttled bandwidth
+            else:
+                body = payloads["small"]
+                chunk_size = len(body)
+                chunk_delay = 0.012
+
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                offset = 0
+                while offset < len(body):
+                    time.sleep(chunk_delay)
+                    end = min(offset + chunk_size, len(body))
+                    self.wfile.write(body[offset:end])
+                    offset = end
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                pass
+
+    return UnevenHandler
+
+
+class UnevenBenchmarkCluster:
+    """Cluster of 10 local servers serving 80% ~5KB, 15% ~200KB, 5% ~3MB pages."""
+
+    def __init__(self, host_count: int = DEFAULT_HOST_COUNT) -> None:
+        self.host_count = host_count
+        self.payloads = _build_uneven_payloads()
+        self.servers: list[ThreadingHTTPServer] = []
+        self.threads: list[threading.Thread] = []
+        self.base_urls: list[str] = []
+
+    def __enter__(self) -> UnevenBenchmarkCluster:
+        handler_cls = _make_uneven_handler(self.payloads)
+        for _ in range(self.host_count):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.servers.append(server)
+            self.threads.append(thread)
+            self.base_urls.append(f"http://127.0.0.1:{port}")
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+        for thread in self.threads:
+            thread.join(timeout=2)
+
+    def build_entries_and_hints(self) -> tuple[list[UrlEntry], dict[str, int]]:
+        # 40 URLs: 32 small (80%), 6 medium (15%), 2 big (5%) placed near tail.
+        categories = (
+            ["small"] * 22
+            + ["medium", "small", "medium", "small", "medium", "small", "medium", "small", "medium", "small"]
+            + ["small", "small", "medium", "big", "small", "small", "small", "big"]
+        )
+        entries: list[UrlEntry] = []
+        size_hints: dict[str, int] = {}
+        for idx, cat in enumerate(categories):
+            url = f"{self.base_urls[idx % len(self.base_urls)]}/{cat}/{idx + 1}"
+            entries.append(UrlEntry(id=idx + 1, url=url))
+            size_hints[url] = len(self.payloads[cat])
+        return entries, size_hints
 
 
 def _run_single_timed_crawl(
@@ -355,6 +491,7 @@ def _benchmark_entry_groups(
 def run_benchmarks(
     *,
     mode: str = "local",
+    scenario: str = "uniform",
     urls_file: str | Path = Path("sample_urls.txt"),
     url_counts: Sequence[int] = URL_COUNTS,
     worker_counts: Sequence[int] = WORKER_COUNTS,
@@ -367,14 +504,16 @@ def run_benchmarks(
     output_info: Path | None = None,
     output_plot: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Run benchmarks in 'local' or 'live' mode and write CSV, JSON, and PNG."""
+    """Run benchmarks in 'local' or 'live' mode ('uniform' or 'uneven' scenario)."""
     if mode not in {"local", "live"}:
         raise ValueError(f"Unsupported mode: {mode!r} (expected 'local' or 'live')")
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unsupported scenario: {scenario!r} (expected {SCENARIOS})")
     if repetitions < 1:
         raise ValueError("repetitions must be at least 1")
 
     validated_workers = validate_worker_counts(worker_counts)
-    default_csv, default_info, default_plot = default_output_paths(mode)
+    default_csv, default_info, default_plot = default_output_paths(mode, scenario)
     csv_path = output_csv if output_csv is not None else default_csv
     info_path = output_info if output_info is not None else default_info
     plot_path = output_plot if output_plot is not None else default_plot
@@ -389,6 +528,18 @@ def run_benchmarks(
         if min_delay is not None
         else (DEFAULT_DELAY if mode == "live" else DEFAULT_LOCAL_DELAY)
     )
+
+    if scenario == "uneven":
+        return _run_uneven_benchmark(
+            worker_counts=validated_workers,
+            repetitions=repetitions,
+            host_count=host_count,
+            timeout=effective_timeout,
+            min_delay=effective_delay,
+            output_csv=csv_path,
+            output_info=info_path,
+            output_plot=plot_path,
+        )
 
     system_info = collect_system_info()
     active_sizes: list[int] = []
@@ -441,6 +592,7 @@ def run_benchmarks(
         info_path,
         system_info,
         mode=mode,
+        scenario="uniform",
         active_sizes=active_sizes,
         worker_counts=validated_workers,
         repetitions=repetitions,
@@ -452,6 +604,212 @@ def run_benchmarks(
     )
     _plot_results(plot_path, rows, active_sizes, validated_workers, system_info, mode)
 
+    return system_info, rows
+
+
+def _run_uneven_benchmark(
+    *,
+    worker_counts: Sequence[int],
+    repetitions: int,
+    host_count: int,
+    timeout: float,
+    min_delay: float,
+    output_csv: Path,
+    output_info: Path,
+    output_plot: Path,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run uneven page-size benchmark comparing static-chunks, dynamic, and largest-first."""
+    system_info = collect_system_info()
+    rows: list[dict[str, Any]] = []
+    size_split_samples: dict[str, list[tuple[float, float]]] = {
+        "small (~5 KB)": [],
+        "medium (~200 KB)": [],
+        "big (~3 MB)": [],
+    }
+
+    with UnevenBenchmarkCluster(host_count=host_count) as cluster, tempfile.TemporaryDirectory() as td:
+        entries, size_hints = cluster.build_entries_and_hints()
+        crawl_csv = Path(td) / "uneven_crawl.csv"
+
+        # Untimed warm-up across all 40 uneven URLs
+        _ = crawl_entries_parallel(
+            entries,
+            max_workers=min(MAX_WORKERS_LIMIT, len(entries)),
+            timeout=timeout,
+            min_delay=min_delay,
+            respect_robots=True,
+            max_bytes=UNEVEN_MAX_BYTES,
+        )
+
+        configs: list[tuple[str, str, int]] = [("sequential", "sequential", 1)]
+        for sched in SCHEDULE_STRATEGIES:
+            for workers in worker_counts:
+                configs.append(("parallel", sched, workers))
+
+        timings: dict[tuple[str, str, int], list[float]] = {c: [] for c in configs}
+        utils: dict[tuple[str, str, int], list[float]] = {c: [] for c in configs}
+        imbalances: dict[tuple[str, str, int], list[float]] = {c: [] for c in configs}
+        fetch_totals: dict[tuple[str, str, int], list[float]] = {c: [] for c in configs}
+        parse_totals: dict[tuple[str, str, int], list[float]] = {c: [] for c in configs}
+
+        rng = random.Random(101)
+        for _ in range(repetitions):
+            round_order = list(configs)
+            rng.shuffle(round_order)
+            for mode_key, sched, workers in round_order:
+                start = time.perf_counter()
+                if mode_key == "sequential":
+                    res = crawl_entries_sequential(
+                        entries,
+                        timeout=timeout,
+                        min_delay=min_delay,
+                        respect_robots=True,
+                        max_bytes=UNEVEN_MAX_BYTES,
+                    )
+                    for item in res:
+                        if "/big/" in item.url:
+                            size_split_samples["big (~3 MB)"].append((item.fetch_ms, item.parse_ms))
+                        elif "/medium/" in item.url:
+                            size_split_samples["medium (~200 KB)"].append((item.fetch_ms, item.parse_ms))
+                        else:
+                            size_split_samples["small (~5 KB)"].append((item.fetch_ms, item.parse_ms))
+                else:
+                    res = crawl_entries_parallel(
+                        entries,
+                        max_workers=workers,
+                        timeout=timeout,
+                        min_delay=min_delay,
+                        respect_robots=True,
+                        max_bytes=UNEVEN_MAX_BYTES,
+                        schedule=sched,
+                        size_hints=size_hints if sched == "largest-first" else None,
+                    )
+                write_results_csv(crawl_csv, res)
+                elapsed = time.perf_counter() - start
+                metrics = compute_worker_metrics(res, elapsed, workers)
+
+                cfg = (mode_key, sched, workers)
+                timings[cfg].append(elapsed)
+                utils[cfg].append(float(metrics["utilization"]))
+                imbalances[cfg].append(float(metrics["imbalance"]))
+                fetch_totals[cfg].append(sum(r.fetch_ms for r in res))
+                parse_totals[cfg].append(sum(r.parse_ms for r in res))
+
+        seq_cfg = ("sequential", "sequential", 1)
+        seq_avg = statistics.mean(timings[seq_cfg])
+        seq_std = statistics.stdev(timings[seq_cfg]) if repetitions > 1 else 0.0
+        seq_fetch = statistics.mean(fetch_totals[seq_cfg])
+        seq_parse = statistics.mean(parse_totals[seq_cfg])
+        rows.append(
+            {
+                "schedule": "sequential",
+                "workers": 1,
+                "url_count": len(entries),
+                "repetitions": repetitions,
+                "avg_time_s": round(seq_avg, 6),
+                "std_time_s": round(seq_std, 6),
+                "speedup": 1.0,
+                "efficiency": 1.0,
+                "utilization": round(statistics.mean(utils[seq_cfg]), 4),
+                "imbalance": round(statistics.mean(imbalances[seq_cfg]), 4),
+                "avg_fetch_ms": round(seq_fetch, 2),
+                "avg_parse_ms": round(seq_parse, 2),
+                "parse_share_pct": round(seq_parse / max(1e-9, seq_fetch + seq_parse) * 100.0, 2),
+            }
+        )
+        print(
+            f"[uneven 40 URLs] sequential    avg={seq_avg:.4f}s std={seq_std:.4f}s "
+            f"fetch={seq_fetch:.1f}ms parse={seq_parse:.1f}ms"
+        )
+
+        for sched in SCHEDULE_STRATEGIES:
+            for workers in worker_counts:
+                cfg = ("parallel", sched, workers)
+                avg_t = statistics.mean(timings[cfg])
+                std_t = statistics.stdev(timings[cfg]) if repetitions > 1 else 0.0
+                speedup = seq_avg / avg_t
+                efficiency = speedup / workers
+                util = statistics.mean(utils[cfg])
+                imb = statistics.mean(imbalances[cfg])
+                f_ms = statistics.mean(fetch_totals[cfg])
+                p_ms = statistics.mean(parse_totals[cfg])
+                rows.append(
+                    {
+                        "schedule": sched,
+                        "workers": workers,
+                        "url_count": len(entries),
+                        "repetitions": repetitions,
+                        "avg_time_s": round(avg_t, 6),
+                        "std_time_s": round(std_t, 6),
+                        "speedup": round(speedup, 4),
+                        "efficiency": round(efficiency, 4),
+                        "utilization": round(util, 4),
+                        "imbalance": round(imb, 4),
+                        "avg_fetch_ms": round(f_ms, 2),
+                        "avg_parse_ms": round(p_ms, 2),
+                        "parse_share_pct": round(p_ms / max(1e-9, f_ms + p_ms) * 100.0, 2),
+                    }
+                )
+                print(
+                    f"[uneven 40 URLs] {sched:<13s} p={workers} avg={avg_t:.4f}s "
+                    f"std={std_t:.4f}s S={speedup:.2f}x util={util:.1%} "
+                    f"imb={imb:.2f}x fetch={f_ms:.1f}ms parse={p_ms:.1f}ms"
+                )
+
+    fetch_parse_split = {}
+    print("\n=== Fetch vs. Parse Time Split (Sequential Full Extraction) ===")
+    for label, samples in size_split_samples.items():
+        if not samples:
+            continue
+        mean_f = statistics.mean(s[0] for s in samples)
+        mean_p = statistics.mean(s[1] for s in samples)
+        share = mean_p / max(1e-9, mean_f + mean_p) * 100.0
+        fetch_parse_split[label] = {
+            "samples": len(samples),
+            "avg_fetch_ms": round(mean_f, 2),
+            "avg_parse_ms": round(mean_p, 2),
+            "parse_share_pct": round(share, 2),
+        }
+        print(
+            f"  {label:<18s}: fetch={mean_f:7.2f}ms, parse={mean_p:7.2f}ms ({share:5.1f}% parse)"
+        )
+
+    uneven_fields = [
+        "schedule",
+        "workers",
+        "url_count",
+        "repetitions",
+        "avg_time_s",
+        "std_time_s",
+        "speedup",
+        "efficiency",
+        "utilization",
+        "imbalance",
+        "avg_fetch_ms",
+        "avg_parse_ms",
+        "parse_share_pct",
+    ]
+    with output_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=uneven_fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _write_system_info(
+        output_info,
+        system_info,
+        mode="local",
+        scenario="uneven",
+        active_sizes=[40],
+        worker_counts=worker_counts,
+        repetitions=repetitions,
+        timeout=timeout,
+        min_delay=min_delay,
+        server_latency=None,
+        host_count=host_count,
+        urls_file=None,
+        extra={"fetch_vs_parse_by_size": fetch_parse_split, "payload_mix": "80% ~5KB, 15% ~200KB, 5% ~3MB"},
+    )
+    _plot_uneven_results(output_plot, rows, worker_counts, system_info)
     return system_info, rows
 
 
@@ -482,6 +840,7 @@ def _write_system_info(
     system_info: dict[str, Any],
     *,
     mode: str,
+    scenario: str = "uniform",
     active_sizes: Sequence[int],
     worker_counts: Sequence[int],
     repetitions: int,
@@ -490,9 +849,11 @@ def _write_system_info(
     server_latency: float | None,
     host_count: int | None,
     urls_file: str | None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     config: dict[str, Any] = {
         "benchmark_mode": mode,
+        "scenario": scenario,
         "url_counts": list(active_sizes),
         "worker_counts": list(worker_counts),
         "repetitions": repetitions,
@@ -502,15 +863,83 @@ def _write_system_info(
     }
     if mode == "local":
         config["simulated_host_count"] = host_count
-        config["simulated_server_latency_s"] = server_latency
+        if server_latency is not None:
+            config["simulated_server_latency_s"] = server_latency
     else:
         config["urls_file"] = urls_file
+    if extra:
+        config.update(extra)
 
     payload = {
         "system": system_info,
         "benchmark_config": config,
     }
     output_info.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _plot_uneven_results(
+    output_plot: Path,
+    rows: Sequence[dict[str, Any]],
+    worker_counts: Sequence[int],
+    system_info: dict[str, Any],
+) -> None:
+    fig, (ax_time, ax_speedup, ax_imb) = plt.subplots(1, 3, figsize=(15, 4.8), dpi=150)
+
+    seq_row = next(r for r in rows if r["schedule"] == "sequential")
+    ax_time.hlines(
+        seq_row["avg_time_s"],
+        xmin=min(worker_counts),
+        xmax=max(worker_counts),
+        colors="gray",
+        linestyles=":",
+        label=f"Sequential ({seq_row['avg_time_s']:.2f}s)",
+    )
+
+    for sched, marker in (("static-chunks", "^"), ("dynamic", "o"), ("largest-first", "s")):
+        s_rows = [r for r in rows if r["schedule"] == sched]
+        xs = [r["workers"] for r in s_rows]
+        ax_time.plot(xs, [r["avg_time_s"] for r in s_rows], marker=marker, linewidth=2, label=sched)
+        ax_speedup.plot(xs, [r["speedup"] for r in s_rows], marker=marker, linewidth=2, label=sched)
+        ax_imb.plot(xs, [r["imbalance"] for r in s_rows], marker=marker, linewidth=2, label=sched)
+
+    ax_speedup.plot(
+        list(worker_counts),
+        list(worker_counts),
+        linestyle="--",
+        color="gray",
+        linewidth=1.3,
+        label="Ideal S(p) = p",
+    )
+
+    ax_time.set_title("Execution Time vs. Workers")
+    ax_time.set_xlabel("Workers (p)")
+    ax_time.set_ylabel("Average Time (s)")
+    ax_time.set_xticks(list(worker_counts))
+    ax_time.grid(True, linestyle="--", alpha=0.4)
+    ax_time.legend()
+
+    ax_speedup.set_title("Speedup S(p) = T_seq / T(p)")
+    ax_speedup.set_xlabel("Workers (p)")
+    ax_speedup.set_ylabel("Speedup S(p)")
+    ax_speedup.set_xticks(list(worker_counts))
+    ax_speedup.grid(True, linestyle="--", alpha=0.4)
+    ax_speedup.legend()
+
+    ax_imb.set_title("Load Imbalance (max / mean busy)")
+    ax_imb.set_xlabel("Workers (p)")
+    ax_imb.set_ylabel("Imbalance Ratio (lower is better)")
+    ax_imb.set_xticks(list(worker_counts))
+    ax_imb.grid(True, linestyle="--", alpha=0.4)
+    ax_imb.legend()
+
+    fig.suptitle(
+        f"CSC-440 Parallel Web Crawler — LOCAL simulated servers - uneven page sizes | "
+        f"Python {system_info['python_version']} | {system_info['cpu']} | {system_info['ram_gb']} GiB RAM",
+        fontsize=9.5,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    fig.savefig(output_plot)
+    plt.close(fig)
 
 
 def _plot_results(
@@ -590,6 +1019,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Benchmark against local simulated servers (default) or live internet URLs.",
     )
     parser.add_argument(
+        "--scenario",
+        choices=list(SCENARIOS),
+        default="uniform",
+        help="Local workload scenario: 'uniform' (default) or 'uneven' (mixed sizes).",
+    )
+    parser.add_argument(
         "--urls-file",
         default="sample_urls.txt",
         help="Input URL file used in --mode live (default: sample_urls.txt).",
@@ -652,10 +1087,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     print("=== System Environment ===")
     for key, val in system_info.items():
         print(f"  {key}: {val}")
-    print(f"\n=== Running Benchmarks ({args.mode.upper()} mode) ===")
+    print(
+        f"\n=== Running Benchmarks ({args.mode.upper()} mode, {args.scenario} scenario) ==="
+    )
 
     run_benchmarks(
         mode=args.mode,
+        scenario=args.scenario,
         urls_file=args.urls_file,
         url_counts=args.sizes,
         worker_counts=args.workers,
@@ -665,7 +1103,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         timeout=args.timeout,
     )
 
-    csv_path, info_path, plot_path = default_output_paths(args.mode)
+    csv_path, info_path, plot_path = default_output_paths(args.mode, args.scenario)
     print(f"\nSaved {csv_path}, {info_path}, and {plot_path}.")
 
 

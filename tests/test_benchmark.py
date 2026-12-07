@@ -22,6 +22,7 @@ def test_benchmark_arg_parser_and_worker_limit() -> None:
 
     default_args = parser.parse_args([])
     assert default_args.mode == "local"
+    assert default_args.scenario == "uniform"
     assert default_args.urls_file == "sample_urls.txt"
     assert default_args.sizes == [10, 30, 60, 100]
     assert default_args.workers == [1, 2, 4, 8]
@@ -63,6 +64,7 @@ def test_benchmark_arg_parser_and_worker_limit() -> None:
 def test_default_output_paths_are_distinct_for_local_and_live() -> None:
     local_paths = default_output_paths("local")
     live_paths = default_output_paths("live")
+    uneven_paths = default_output_paths("local", "uneven")
     assert local_paths == (
         Path("benchmark_results.csv"),
         Path("benchmark_system_info.json"),
@@ -73,7 +75,13 @@ def test_default_output_paths_are_distinct_for_local_and_live() -> None:
         Path("benchmark_live_system_info.json"),
         Path("benchmark_live_plot.png"),
     )
+    assert uneven_paths == (
+        Path("benchmark_uneven_results.csv"),
+        Path("benchmark_uneven_system_info.json"),
+        Path("benchmark_uneven_plot.png"),
+    )
     assert set(local_paths).isdisjoint(set(live_paths))
+    assert set(local_paths).isdisjoint(set(uneven_paths))
 
 
 def test_live_mode_skips_oversized_batches_without_internet(

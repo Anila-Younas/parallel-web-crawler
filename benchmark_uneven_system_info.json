@@ -1,0 +1,48 @@
+{
+  "system": {
+    "python_version": "3.14.7",
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1245U",
+    "logical_cores": 12,
+    "ram_gb": 15.64
+  },
+  "benchmark_config": {
+    "benchmark_mode": "local",
+    "scenario": "uneven",
+    "url_counts": [
+      40
+    ],
+    "worker_counts": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "repetitions": 5,
+    "timeout_s": 5.0,
+    "min_delay_s": 0.01,
+    "respect_robots": true,
+    "simulated_host_count": 10,
+    "fetch_vs_parse_by_size": {
+      "small (~5 KB)": {
+        "samples": 160,
+        "avg_fetch_ms": 14.84,
+        "avg_parse_ms": 9.23,
+        "parse_share_pct": 38.35
+      },
+      "medium (~200 KB)": {
+        "samples": 30,
+        "avg_fetch_ms": 77.11,
+        "avg_parse_ms": 79.61,
+        "parse_share_pct": 50.8
+      },
+      "big (~3 MB)": {
+        "samples": 10,
+        "avg_fetch_ms": 772.66,
+        "avg_parse_ms": 878.37,
+        "parse_share_pct": 53.2
+      }
+    },
+    "payload_mix": "80% ~5KB, 15% ~200KB, 5% ~3MB"
+  }
+}
