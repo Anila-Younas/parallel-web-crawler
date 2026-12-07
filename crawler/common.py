@@ -1,8 +1,9 @@
-"""Shared crawling, HTML extraction, politeness, and CSV utilities.
+"""Shared crawling, HTML extraction, politeness, and CSV/JSONL utilities.
 
 Architectural notes:
-- Worker-isolation & single-writer CSV output: workers return one CrawlResult
-  record each and never mutate shared output lists or open the CSV file.
+- Worker-isolation & single-writer output: workers return one immutable
+  CrawlResult record each and never mutate shared output lists or open CSV,
+  JSONL, or HTML files. Only the main thread collects results and writes files.
 - Thread-local requests.Session usage avoids sharing mutable Session state
   (cookies/adapters) across ThreadPoolExecutor worker threads, improving on the
   shared Session pattern observed in references/erikvanzijst-gist/mt.py.
@@ -11,12 +12,16 @@ Architectural notes:
 from __future__ import annotations
 
 import csv
+import hashlib
+import importlib.util
+import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Sequence
-from urllib.parse import urlsplit
+from typing import Any, Iterable, Sequence
+from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -30,6 +35,26 @@ CSV_FIELDNAMES: tuple[str, ...] = (
     "link_count",
     "fetch_duration",
     "error",
+    "final_url",
+    "content_type",
+    "meta_description",
+    "canonical_url",
+    "html_lang",
+    "h1_count",
+    "h2_count",
+    "h3_count",
+    "word_count",
+    "image_count",
+    "page_size_bytes",
+    "truncated",
+    "content_hash",
+    "page_type",
+    "fetch_ms",
+    "parse_ms",
+    "worker",
+    "crawled_at",
+    "depth",
+    "parent_url",
 )
 
 DEFAULT_TIMEOUT: float = 10.0
@@ -39,6 +64,7 @@ DEFAULT_USER_AGENT: str = "CSC440ParallelCrawler/1.0"
 HTML_CONTENT_TYPES: frozenset[str] = frozenset({"text/html", "application/xhtml+xml"})
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+BS4_PARSER: str = "lxml" if importlib.util.find_spec("lxml") is not None else "html.parser"
 
 
 def _proxies_for_url(url: str) -> dict[str, str] | None:
@@ -49,12 +75,48 @@ def _proxies_for_url(url: str) -> dict[str, str] | None:
     return None
 
 
+def _utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_whitespace(value: str) -> str:
+    """Collapse internal whitespace and strip surrounding spaces."""
+    return " ".join(value.split())
+
+
+def compute_sha256(text: str) -> str:
+    """Return SHA-256 hex digest of UTF-8 text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class UrlEntry:
     """Validated/queued input URL paired with its stable 1-based input ID."""
 
     id: int
     url: str
+    depth: int = 0
+    parent_url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedPageData:
+    """Structured content extracted from an HTML document."""
+
+    title: str = ""
+    meta_description: str = ""
+    canonical_url: str = ""
+    html_lang: str = ""
+    h1: tuple[str, ...] = ()
+    h2: tuple[str, ...] = ()
+    h3: tuple[str, ...] = ()
+    text: str = ""
+    word_count: int = 0
+    link_count: int = 0
+    links: tuple[dict[str, Any], ...] = ()
+    images: tuple[dict[str, str], ...] = ()
+    content_hash: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,9 +130,32 @@ class CrawlResult:
     link_count: int
     fetch_duration: float
     error: str
+    final_url: str = ""
+    content_type: str = ""
+    meta_description: str = ""
+    canonical_url: str = ""
+    html_lang: str = ""
+    h1: tuple[str, ...] = ()
+    h2: tuple[str, ...] = ()
+    h3: tuple[str, ...] = ()
+    text: str = ""
+    word_count: int = 0
+    links: tuple[dict[str, Any], ...] = ()
+    images: tuple[dict[str, str], ...] = ()
+    page_size_bytes: int = 0
+    truncated: bool = False
+    content_hash: str = ""
+    page_type: str = ""
+    fetch_ms: float = 0.0
+    parse_ms: float = 0.0
+    worker: str = ""
+    crawled_at: str = field(default_factory=_utc_now_iso)
+    depth: int = 0
+    parent_url: str = ""
+    raw_html: str | None = None
 
     def to_csv_row(self) -> dict[str, object]:
-        """Serialize this record into a dict matching CSV_FIELDNAMES."""
+        """Serialize scalar fields into a dict matching CSV_FIELDNAMES."""
         return {
             "id": self.id,
             "url": self.url,
@@ -78,6 +163,60 @@ class CrawlResult:
             "status": "" if self.status == "" or self.status is None else self.status,
             "link_count": self.link_count,
             "fetch_duration": f"{self.fetch_duration:.6f}",
+            "error": self.error,
+            "final_url": self.final_url,
+            "content_type": self.content_type,
+            "meta_description": self.meta_description,
+            "canonical_url": self.canonical_url,
+            "html_lang": self.html_lang,
+            "h1_count": len(self.h1),
+            "h2_count": len(self.h2),
+            "h3_count": len(self.h3),
+            "word_count": self.word_count,
+            "image_count": len(self.images),
+            "page_size_bytes": self.page_size_bytes,
+            "truncated": self.truncated,
+            "content_hash": self.content_hash,
+            "page_type": self.page_type,
+            "fetch_ms": f"{self.fetch_ms:.3f}",
+            "parse_ms": f"{self.parse_ms:.3f}",
+            "worker": self.worker,
+            "crawled_at": self.crawled_at,
+            "depth": self.depth,
+            "parent_url": self.parent_url,
+        }
+
+    def to_jsonl_dict(self) -> dict[str, object]:
+        """Serialize the full extracted page record (excluding raw HTML blob)."""
+        return {
+            "id": self.id,
+            "url": self.url,
+            "final_url": self.final_url,
+            "status": "" if self.status == "" or self.status is None else self.status,
+            "content_type": self.content_type,
+            "title": self.title,
+            "meta_description": self.meta_description,
+            "canonical_url": self.canonical_url,
+            "html_lang": self.html_lang,
+            "h1": list(self.h1),
+            "h2": list(self.h2),
+            "h3": list(self.h3),
+            "text": self.text,
+            "word_count": self.word_count,
+            "link_count": self.link_count,
+            "links": list(self.links),
+            "images": list(self.images),
+            "page_size_bytes": self.page_size_bytes,
+            "truncated": self.truncated,
+            "content_hash": self.content_hash,
+            "page_type": self.page_type,
+            "fetch_duration": round(self.fetch_duration, 6),
+            "fetch_ms": round(self.fetch_ms, 3),
+            "parse_ms": round(self.parse_ms, 3),
+            "worker": self.worker,
+            "crawled_at": self.crawled_at,
+            "depth": self.depth,
+            "parent_url": self.parent_url,
             "error": self.error,
         }
 
@@ -130,7 +269,7 @@ def load_urls(file_path: str | Path) -> list[UrlEntry]:
             if not url or url in seen:
                 continue
             seen.add(url)
-            entries.append(UrlEntry(id=len(entries) + 1, url=url))
+            entries.append(UrlEntry(id=len(entries) + 1, url=url, depth=0, parent_url=""))
 
     return entries
 
@@ -239,17 +378,161 @@ class HostRateLimiter:
             time.sleep(sleep_duration)
 
 
-def extract_page_info(html: str | bytes) -> tuple[str, int]:
-    """Extract normalized page title and hyperlink count from HTML content."""
-    soup = BeautifulSoup(html, "html.parser")
+def extract_full_page_data(
+    html: str | bytes,
+    *,
+    base_url: str = "",
+) -> ExtractedPageData:
+    """Extract metadata, headings, normalized text, links, and images from HTML."""
+    soup = BeautifulSoup(html, BS4_PARSER)
 
     title = ""
     if soup.title is not None:
-        raw_title = soup.title.get_text(" ", strip=True)
-        title = " ".join(raw_title.split())
+        title = _normalize_whitespace(soup.title.get_text(" ", strip=True))
 
-    link_count = len(soup.find_all("a", href=True))
-    return title, link_count
+    meta_description = ""
+    meta_tag = soup.find(
+        "meta",
+        attrs={"name": lambda val: isinstance(val, str) and val.strip().lower() == "description"},
+    )
+    if meta_tag is not None:
+        content_attr = meta_tag.get("content")
+        if isinstance(content_attr, str):
+            meta_description = _normalize_whitespace(content_attr)
+
+    canonical_url = ""
+    canon_tag = soup.find(
+        "link",
+        attrs={
+            "rel": lambda rel: (
+                isinstance(rel, (list, tuple))
+                and any(isinstance(r, str) and r.strip().lower() == "canonical" for r in rel)
+            )
+            or (isinstance(rel, str) and rel.strip().lower() == "canonical")
+        },
+    )
+    if canon_tag is not None:
+        href_attr = canon_tag.get("href")
+        if isinstance(href_attr, str) and href_attr.strip():
+            canonical_url = (
+                urljoin(base_url, href_attr.strip()) if base_url else href_attr.strip()
+            )
+
+    html_lang = ""
+    html_tag = soup.find("html")
+    if html_tag is not None:
+        lang_attr = html_tag.get("lang")
+        if isinstance(lang_attr, str):
+            html_lang = _normalize_whitespace(lang_attr)
+
+    h1 = tuple(
+        t
+        for tag in soup.find_all("h1")
+        if (t := _normalize_whitespace(tag.get_text(" ", strip=True)))
+    )
+    h2 = tuple(
+        t
+        for tag in soup.find_all("h2")
+        if (t := _normalize_whitespace(tag.get_text(" ", strip=True)))
+    )
+    h3 = tuple(
+        t
+        for tag in soup.find_all("h3")
+        if (t := _normalize_whitespace(tag.get_text(" ", strip=True)))
+    )
+
+    base_host = urlsplit(base_url).netloc.lower() if base_url else ""
+    anchor_tags = soup.find_all("a", href=True)
+    link_count = len(anchor_tags)
+    extracted_links: list[dict[str, Any]] = []
+    for tag in anchor_tags:
+        raw_href = tag.get("href")
+        if not isinstance(raw_href, str):
+            continue
+        href = raw_href.strip()
+        resolved = urljoin(base_url, href) if base_url else href
+        anchor_text = _normalize_whitespace(tag.get_text(" ", strip=True))
+        link_host = urlsplit(resolved).netloc.lower()
+        is_internal = bool(base_host and link_host == base_host)
+        extracted_links.append(
+            {
+                "url": resolved,
+                "text": anchor_text,
+                "internal": is_internal,
+            }
+        )
+
+    extracted_images: list[dict[str, str]] = []
+    for img in soup.find_all("img"):
+        raw_src = img.get("src")
+        src = ""
+        if isinstance(raw_src, str) and raw_src.strip():
+            src = urljoin(base_url, raw_src.strip()) if base_url else raw_src.strip()
+        raw_alt = img.get("alt")
+        alt = _normalize_whitespace(raw_alt) if isinstance(raw_alt, str) else ""
+        if src or alt:
+            extracted_images.append({"src": src, "alt": alt})
+
+    # Remove non-visible script/style/noscript tags before extracting visible text.
+    for hidden in soup(["script", "style", "noscript"]):
+        hidden.decompose()
+
+    visible_text = _normalize_whitespace(soup.get_text(" ", strip=True))
+    word_count = len(visible_text.split()) if visible_text else 0
+    content_hash = compute_sha256(visible_text)
+
+    return ExtractedPageData(
+        title=title,
+        meta_description=meta_description,
+        canonical_url=canonical_url,
+        html_lang=html_lang,
+        h1=h1,
+        h2=h2,
+        h3=h3,
+        text=visible_text,
+        word_count=word_count,
+        link_count=link_count,
+        links=tuple(extracted_links),
+        images=tuple(extracted_images),
+        content_hash=content_hash,
+    )
+
+
+def extract_page_info(html: str | bytes) -> tuple[str, int]:
+    """Extract normalized page title and hyperlink count from HTML content."""
+    data = extract_full_page_data(html)
+    return data.title, data.link_count
+
+
+def _error_result(
+    entry: UrlEntry,
+    *,
+    start: float,
+    error: str,
+    status: int | str = "",
+    final_url: str = "",
+    content_type: str = "",
+    page_size_bytes: int = 0,
+    fetch_ms: float = 0.0,
+) -> CrawlResult:
+    return CrawlResult(
+        id=entry.id,
+        url=entry.url,
+        title="",
+        status=status,
+        link_count=0,
+        fetch_duration=time.perf_counter() - start,
+        error=error,
+        final_url=final_url,
+        content_type=content_type,
+        page_size_bytes=page_size_bytes,
+        fetch_ms=fetch_ms,
+        parse_ms=0.0,
+        worker=threading.current_thread().name,
+        crawled_at=_utc_now_iso(),
+        depth=entry.depth,
+        parent_url=entry.parent_url,
+    )
 
 
 def crawl_url(
@@ -263,13 +546,13 @@ def crawl_url(
     robots_cache: RobotsPolicyCache | None = None,
     rate_limiter: HostRateLimiter | None = None,
     user_agent: str = DEFAULT_USER_AGENT,
+    save_html: bool = False,
 ) -> CrawlResult:
-    """Fetch a single URL and extract metadata without following links.
+    """Fetch a single URL and extract full page metadata without following links.
 
     Handles invalid URLs, robots.txt disallowances, timeouts, connection errors,
     HTTP error codes, and non-HTML responses gracefully by returning a populated
-    CrawlResult with a descriptive error message. Supports optional bounded
-    retries (max_retries) for transient network errors or 429/5xx statuses.
+    CrawlResult with a descriptive error message.
     """
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
@@ -278,15 +561,7 @@ def crawl_url(
 
     is_valid, validation_error = validate_url(entry.url)
     if not is_valid:
-        return CrawlResult(
-            id=entry.id,
-            url=entry.url,
-            title="",
-            status="",
-            link_count=0,
-            fetch_duration=time.perf_counter() - start,
-            error=validation_error,
-        )
+        return _error_result(entry, start=start, error=validation_error)
 
     parsed = urlsplit(entry.url)
     host_key = f"{parsed.scheme.lower()}://{parsed.netloc}"
@@ -303,15 +578,7 @@ def crawl_url(
                 entry.url, active_session, timeout
             )
             if not allowed:
-                return CrawlResult(
-                    id=entry.id,
-                    url=entry.url,
-                    title="",
-                    status="",
-                    link_count=0,
-                    fetch_duration=time.perf_counter() - start,
-                    error="Blocked by robots.txt",
-                )
+                return _error_result(entry, start=start, error="Blocked by robots.txt")
 
         effective_delay = max(min_delay, crawl_delay or 0.0)
         attempts = max_retries + 1
@@ -319,6 +586,7 @@ def crawl_url(
         for attempt in range(attempts):
             active_limiter.wait_for_host(host_key, effective_delay)
 
+            fetch_start = time.perf_counter()
             try:
                 response = active_session.get(
                     entry.url,
@@ -326,41 +594,36 @@ def crawl_url(
                     headers={"User-Agent": user_agent},
                     proxies=_proxies_for_url(entry.url),
                 )
+                fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
             except requests.Timeout:
+                fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
                 if attempt + 1 < attempts:
                     time.sleep(0.1 * (attempt + 1))
                     continue
-                return CrawlResult(
-                    id=entry.id,
-                    url=entry.url,
-                    title="",
-                    status="",
-                    link_count=0,
-                    fetch_duration=time.perf_counter() - start,
+                return _error_result(
+                    entry,
+                    start=start,
                     error=f"Request timed out after {timeout}s",
+                    fetch_ms=fetch_ms,
                 )
             except requests.ConnectionError as exc:
+                fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
                 if attempt + 1 < attempts:
                     time.sleep(0.1 * (attempt + 1))
                     continue
-                return CrawlResult(
-                    id=entry.id,
-                    url=entry.url,
-                    title="",
-                    status="",
-                    link_count=0,
-                    fetch_duration=time.perf_counter() - start,
+                return _error_result(
+                    entry,
+                    start=start,
                     error=f"Connection error: {exc}",
+                    fetch_ms=fetch_ms,
                 )
             except requests.RequestException as exc:
-                return CrawlResult(
-                    id=entry.id,
-                    url=entry.url,
-                    title="",
-                    status="",
-                    link_count=0,
-                    fetch_duration=time.perf_counter() - start,
+                fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
+                return _error_result(
+                    entry,
+                    start=start,
                     error=f"Request error: {exc}",
+                    fetch_ms=fetch_ms,
                 )
 
             status_code = response.status_code
@@ -368,40 +631,77 @@ def crawl_url(
                 time.sleep(0.1 * (attempt + 1))
                 continue
 
+            final_url = response.url or entry.url
+            raw_content_type = response.headers.get("Content-Type", "")
+            mime_type = raw_content_type.split(";", 1)[0].strip().lower()
+            raw_bytes = response.content or b""
+            page_size_bytes = len(raw_bytes)
+
             if status_code >= 400:
                 reason = f" {response.reason}" if response.reason else ""
-                return CrawlResult(
-                    id=entry.id,
-                    url=entry.url,
-                    title="",
+                return _error_result(
+                    entry,
+                    start=start,
                     status=status_code,
-                    link_count=0,
-                    fetch_duration=time.perf_counter() - start,
+                    final_url=final_url,
+                    content_type=mime_type,
+                    page_size_bytes=page_size_bytes,
+                    fetch_ms=fetch_ms,
                     error=f"HTTP error: {status_code}{reason}",
                 )
 
-            raw_content_type = response.headers.get("Content-Type", "")
-            mime_type = raw_content_type.split(";", 1)[0].strip().lower()
             if mime_type and mime_type not in HTML_CONTENT_TYPES:
-                return CrawlResult(
-                    id=entry.id,
-                    url=entry.url,
-                    title="",
+                return _error_result(
+                    entry,
+                    start=start,
                     status=status_code,
-                    link_count=0,
-                    fetch_duration=time.perf_counter() - start,
+                    final_url=final_url,
+                    content_type=mime_type,
+                    page_size_bytes=page_size_bytes,
+                    fetch_ms=fetch_ms,
                     error=f"Non-HTML content-type: {mime_type}",
                 )
 
-            title, link_count = extract_page_info(response.content)
+            parse_start = time.perf_counter()
+            extracted = extract_full_page_data(raw_bytes, base_url=final_url)
+            parse_ms = (time.perf_counter() - parse_start) * 1000.0
+
+            raw_html: str | None = None
+            if save_html:
+                encoding = response.encoding or "utf-8"
+                raw_html = raw_bytes.decode(encoding, errors="replace")
+
             return CrawlResult(
                 id=entry.id,
                 url=entry.url,
-                title=title,
+                title=extracted.title,
                 status=status_code,
-                link_count=link_count,
+                link_count=extracted.link_count,
                 fetch_duration=time.perf_counter() - start,
                 error="",
+                final_url=final_url,
+                content_type=mime_type,
+                meta_description=extracted.meta_description,
+                canonical_url=extracted.canonical_url,
+                html_lang=extracted.html_lang,
+                h1=extracted.h1,
+                h2=extracted.h2,
+                h3=extracted.h3,
+                text=extracted.text,
+                word_count=extracted.word_count,
+                links=extracted.links,
+                images=extracted.images,
+                page_size_bytes=page_size_bytes,
+                truncated=False,
+                content_hash=extracted.content_hash,
+                page_type="static",
+                fetch_ms=fetch_ms,
+                parse_ms=parse_ms,
+                worker=threading.current_thread().name,
+                crawled_at=_utc_now_iso(),
+                depth=entry.depth,
+                parent_url=entry.parent_url,
+                raw_html=raw_html,
             )
 
         raise RuntimeError("Unreachable retry loop termination")
@@ -419,6 +719,52 @@ def write_results_csv(output_path: str | Path, results: Iterable[CrawlResult]) -
         writer.writeheader()
         for record in results:
             writer.writerow(record.to_csv_row())
+
+
+def write_pages_jsonl(output_path: str | Path, results: Iterable[CrawlResult]) -> None:
+    """Write full extracted page records once to a JSON Lines file."""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for record in results:
+            handle.write(json.dumps(record.to_jsonl_dict(), ensure_ascii=False) + "\n")
+
+
+def write_saved_html_files(
+    html_dir: str | Path,
+    results: Iterable[CrawlResult],
+) -> None:
+    """Write raw HTML payloads returned by workers once on the main thread."""
+    directory = Path(html_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    for record in results:
+        if record.raw_html is not None:
+            file_path = directory / f"{record.id:04d}.html"
+            file_path.write_text(record.raw_html, encoding="utf-8")
+
+
+def write_crawl_outputs(
+    output_csv: str | Path,
+    results: Sequence[CrawlResult],
+    *,
+    pages_jsonl_path: str | Path | None = None,
+    save_html: bool = False,
+    html_dir: str | Path | None = None,
+) -> None:
+    """Write results.csv, pages.jsonl, and optional raw HTML files on the main thread."""
+    csv_path = Path(output_csv)
+    write_results_csv(csv_path, results)
+    jsonl_target = (
+        Path(pages_jsonl_path)
+        if pages_jsonl_path is not None
+        else csv_path.with_name("pages.jsonl")
+    )
+    write_pages_jsonl(jsonl_target, results)
+    if save_html:
+        target_html_dir = (
+            Path(html_dir) if html_dir is not None else csv_path.with_name("pages")
+        )
+        write_saved_html_files(target_html_dir, results)
 
 
 def build_cli_summary(results: Sequence[CrawlResult], elapsed: float) -> str:

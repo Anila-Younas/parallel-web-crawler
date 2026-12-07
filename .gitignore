@@ -6,4 +6,8 @@ __pycache__/
 .venv/
 venv/
 results.csv
+pages.jsonl
+pages/
+changes.csv
+snapshots/
 !sample_results_*.csv

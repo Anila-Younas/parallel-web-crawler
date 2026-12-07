@@ -7,8 +7,8 @@ Reference notes:
 - Unlike references/erikvanzijst-gist/mt.py (which shares one requests.Session
   and mutates shared state under a lock), each worker thread uses its own
   thread-local requests.Session and returns a single immutable CrawlResult.
-  The main thread collects all futures, indexes results by input ID, and writes
-  the CSV file once at the end.
+  The main thread collects all futures, indexes results in deterministic order,
+  and writes CSV/JSONL/HTML files once at the end.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from crawler.common import (
     build_cli_summary,
     crawl_url,
     load_urls,
-    write_results_csv,
+    write_crawl_outputs,
 )
 
 
@@ -48,14 +48,17 @@ def crawl_entries_parallel(
     max_retries: int = DEFAULT_RETRIES,
     respect_robots: bool = True,
     user_agent: str = DEFAULT_USER_AGENT,
+    save_html: bool = False,
 ) -> list[CrawlResult]:
     """Crawl pre-loaded URL entries concurrently using a thread pool.
 
-    Workers never write to CSV or shared result lists; each worker returns one
-    CrawlResult and the main thread places records by input ID.
+    Workers never write to CSV/JSONL/HTML or shared result lists; each worker
+    returns one immutable CrawlResult and the main thread places records in order.
     """
     if max_workers < 1:
         raise ValueError("max_workers must be at least 1")
+    if max_workers > 8:
+        raise ValueError("max_workers must not exceed 8")
     if not entries:
         return []
 
@@ -87,6 +90,7 @@ def crawl_entries_parallel(
             robots_cache=robots_cache,
             rate_limiter=rate_limiter,
             user_agent=user_agent,
+            save_html=save_html,
         )
 
     ordered_results: list[CrawlResult | None] = [None] * len(entries)
@@ -117,8 +121,11 @@ def crawl_parallel(
     max_retries: int = DEFAULT_RETRIES,
     respect_robots: bool = True,
     user_agent: str = DEFAULT_USER_AGENT,
+    pages_jsonl_path: str | Path | None = None,
+    save_html: bool = False,
+    html_dir: str | Path | None = None,
 ) -> list[CrawlResult]:
-    """Load URLs from input_path, crawl in parallel, and write output_path CSV once."""
+    """Load URLs from input_path, crawl in parallel, and write CSV/JSONL outputs once."""
     entries = load_urls(input_path)
     results = crawl_entries_parallel(
         entries,
@@ -128,8 +135,15 @@ def crawl_parallel(
         max_retries=max_retries,
         respect_robots=respect_robots,
         user_agent=user_agent,
+        save_html=save_html,
     )
-    write_results_csv(output_path, results)
+    write_crawl_outputs(
+        output_path,
+        results,
+        pages_jsonl_path=pages_jsonl_path,
+        save_html=save_html,
+        html_dir=html_dir,
+    )
     return results
 
 
@@ -145,11 +159,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Output CSV file path (default: results.csv).",
     )
     parser.add_argument(
+        "--pages-jsonl",
+        default=None,
+        help="Output JSONL path for full page records (default: pages.jsonl next to CSV).",
+    )
+    parser.add_argument(
+        "--save-html",
+        action="store_true",
+        help="Save raw HTML files into a pages/ folder next to the CSV output.",
+    )
+    parser.add_argument(
         "-w",
         "--workers",
         type=int,
         default=4,
-        help="Number of ThreadPoolExecutor worker threads (default: 4).",
+        help="Number of ThreadPoolExecutor worker threads, max 8 (default: 4).",
     )
     parser.add_argument(
         "-t",
@@ -192,6 +216,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_delay=args.delay,
         max_retries=args.retries,
         respect_robots=not args.no_robots,
+        pages_jsonl_path=args.pages_jsonl,
+        save_html=args.save_html,
     )
     elapsed = time.perf_counter() - start
     print(build_cli_summary(results, elapsed))
