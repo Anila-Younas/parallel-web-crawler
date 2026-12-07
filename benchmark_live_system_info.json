@@ -1,0 +1,27 @@
+{
+  "system": {
+    "python_version": "3.14.7",
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1245U",
+    "logical_cores": 12,
+    "ram_gb": 15.64
+  },
+  "benchmark_config": {
+    "benchmark_mode": "live",
+    "url_counts": [
+      10,
+      30
+    ],
+    "worker_counts": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "repetitions": 2,
+    "timeout_s": 6.0,
+    "min_delay_s": 0.1,
+    "respect_robots": true,
+    "urls_file": "sample_urls.txt"
+  }
+}

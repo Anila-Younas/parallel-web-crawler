@@ -18,21 +18,27 @@ This repository implements the complete software artifact for Assignments 1 and 
 ```text
 .
 ├── crawler/
-│   ├── __init__.py       # Package exports (lazy runner exports for clean -m execution)
-│   ├── common.py         # URL validation/loading, robots.txt cache, rate limiter, fetch, HTML extraction, CSV writer
-│   ├── sequential.py     # Sequential baseline crawler and CLI
-│   └── parallel.py       # ThreadPoolExecutor parallel crawler and CLI
+│   ├── __init__.py               # Package exports (lazy runner exports for clean -m execution)
+│   ├── common.py                 # URL validation/loading, robots.txt cache, rate limiter, fetch, HTML extraction, CSV writer
+│   ├── sequential.py             # Sequential baseline crawler and CLI
+│   └── parallel.py               # ThreadPoolExecutor parallel crawler and CLI
 ├── tests/
 │   ├── __init__.py
-│   ├── conftest.py       # Local multithreaded HTTP test server fixture
-│   └── test_crawler.py   # Equivalence, ordering, error, robots.txt, and retry tests
-├── benchmark.py          # Multi-size, multi-worker timing suite + CSV/JSON/plot generator
-├── benchmark_results.csv
+│   ├── conftest.py               # Local multithreaded HTTP test server fixture
+│   ├── test_crawler.py           # Equivalence, ordering, error, robots.txt, and retry tests (9 tests)
+│   └── test_benchmark.py         # Offline benchmark CLI parsing, size-skipping, and output-path tests (3 tests)
+├── benchmark.py                  # Local & live benchmark suite + CSV/JSON/plot generator
+├── benchmark_results.csv         # Local benchmark metrics
 ├── benchmark_system_info.json
 ├── benchmark_plot.png
-├── sample_urls.txt       # Sample input URL list
+├── benchmark_live_results.csv    # Live-internet benchmark metrics
+├── benchmark_live_system_info.json
+├── benchmark_live_plot.png
+├── sample_urls.txt               # 121 verified public URLs across 121 distinct domains
+├── sample_results_seq.csv        # Sample sequential crawl output (first 30 URLs of sample_urls.txt)
+├── sample_results_par.csv        # Sample 4-worker parallel crawl output (first 30 URLs of sample_urls.txt)
 ├── requirements.txt
-└── .gitignore            # Excludes references/, caches, and results.csv
+└── .gitignore                    # Excludes references/, caches, and results.csv (keeps sample_results_*.csv)
 ```
 
 ---
@@ -88,92 +94,124 @@ python -m crawler.parallel sample_urls.txt -w 4 -o results.csv
 Additional option:
 - `-w`, `--workers`: Number of `ThreadPoolExecutor` worker threads (default: `4`)
 
-### 3. Input & Output Specification
+### 3. Input, Sample Outputs & Output Specification
 
-- **Input**: UTF-8 text file with one HTTP/HTTPS URL per line. Empty lines are stripped/ignored, duplicate URLs are removed while preserving first-seen order (`O(N)` set lookup), and each unique entry receives a stable 1-based `id`.
+- **Input ([sample_urls.txt](sample_urls.txt))**: Contains `121` distinct, verified public HTTPS URLs spread across `121` distinct domains (`1` URL per domain) so per-host rate limiting does not serialize parallel workers. Empty lines are stripped/ignored, duplicates are removed in `O(N)` while preserving first-seen order, and each unique entry receives a stable 1-based `id`.
 - **Output (`results.csv`)**: One row per unique URL, strictly in input order, with columns:
   `id, url, title, status, link_count, fetch_duration, error`
+- **Sample Live Outputs**: [sample_results_seq.csv](sample_results_seq.csv) (sequential) and [sample_results_par.csv](sample_results_par.csv) (`4` workers) were generated on the first `30` URLs of `sample_urls.txt` (`30/30` succeeded in both: `174.042s` sequential vs. `78.628s` parallel). *Note: live websites update continuously, so `title`, `link_count`, and `fetch_duration` can differ slightly between runs.*
 - **No recursive crawling**: Only the target page is fetched and its `<a href="...">` links are counted.
 - **Error resilience**: Invalid URLs, `robots.txt` disallowances, timeouts, connection errors, HTTP 4xx/5xx responses, and non-HTML MIME types produce a row with a descriptive `error` message without stopping the crawl.
 
 ### 4. Tests
 
-Run the automated test suite (which spins up a local `ThreadingHTTPServer` serving fast, slow, flaky 503, 404, non-HTML, and `robots.txt`-restricted routes):
+Run the offline automated test suite (spins up a local `ThreadingHTTPServer`; requires no internet):
 
 ```bash
 python -m pytest -v
 ```
-
-### 5. Benchmarks
-
-Run the timing benchmark across `10, 30, 60, 100` URLs for sequential mode and `1, 2, 4, 8` worker threads (`5` repetitions each):
-
-```bash
-python benchmark.py
-```
-
-This generates `benchmark_results.csv`, `benchmark_system_info.json`, and `benchmark_plot.png`.
 
 ---
 
 ## Design Explanation (Aligned with Assignments 1 & 2)
 
 1. **Task Parallelism & Shared-Memory Scope (`crawler/parallel.py`)**:
-   As established in Assignments 1 and 2, for fixed-list workloads of `10–100` URLs, single-machine shared-memory multithreading avoids the coordination and broker overhead of distributed frameworks (e.g., Kafka/Redis clusters). Each URL is submitted as an independent task to `ThreadPoolExecutor`.
+   For workloads of `10–100` URLs, single-machine shared-memory multithreading avoids the coordination overhead of distributed frameworks (Kafka/Redis). Each URL is submitted as an independent task to `ThreadPoolExecutor`.
 
 2. **Worker Isolation & Single-Writer CSV Output**:
-   Worker threads never write to `results.csv` and never mutate shared output lists. Each worker returns one immutable `CrawlResult` dataclass via its `Future`. The main thread collects completed futures via `as_completed()`, places each record into `ordered_results[record.id - 1]` by its stable input `id`, and writes `results.csv` once at the end.
+   Worker threads never write to `results.csv` and never mutate shared output lists. Each worker returns one immutable `CrawlResult` dataclass via its `Future`. The main thread collects completed futures via `as_completed()`, places each record at its original input index, and writes `results.csv` once at the end.
 
 3. **Thread-Safe HTTP Sessions, `robots.txt`, and Host-Based Politeness (`crawler/common.py`)**:
-   - **Thread-local `requests.Session`**: Rather than sharing one mutable `requests.Session` across threads, each worker thread lazily creates and reuses a `threading.local()` session for HTTP keep-alive connection pooling, closed cleanly in a `finally` block.
+   - **Thread-local `requests.Session`**: Each worker thread lazily creates and reuses a `threading.local()` session for HTTP keep-alive connection pooling, closed cleanly in a `finally` block.
    - **Thread-safe `RobotsPolicyCache`**: Caches parsed `RobotFileParser` rules per origin (`scheme://netloc`) using per-origin locks so `robots.txt` is fetched at most once per host without blocking other hosts.
    - **Per-host `HostRateLimiter`** (inspired by host-frontier scheduling in Mercator/Nutch/StormCrawler): Reserves future per-host dispatch timestamps under a brief lock and sleeps outside the lock so different hosts run concurrently while enforcing `max(min_delay, crawl_delay)` per host.
    - **Optional bounded retries** (`--retries`): Supports limited retries with short linear backoff for transient timeouts, connection errors, and `429`/`5xx` status codes identically across sequential and parallel modes.
 
-4. **Why Multithreading Scales Under the GIL**:
-   Python's Global Interpreter Lock serializes CPU bytecode execution, but socket I/O (`connect`, `send`, `recv`) and `time.sleep()` release the GIL. Since web page fetching is I/O-bound, `ThreadPoolExecutor` overlaps network waiting across workers.
+4. **Why Multithreading Scales Under the GIL (and When It Doesn't)**:
+   Python's GIL serializes CPU bytecode execution, while socket I/O and `time.sleep()` release the GIL. I/O-bound page fetching overlaps cleanly across threads, whereas CPU-heavy HTML parsing on huge pages (e.g., `https://html.spec.whatwg.org/` with `69,468` `<a>` tags) stays GIL-bound and limits multi-worker speedup.
 
 ---
 
-## Measured Benchmark Results
+## Live vs Local Benchmark
 
-Measured locally using `benchmark.py` (`time.perf_counter()` including CSV output in both modes, `5` repetitions per configuration, `10` local `ThreadingHTTPServer` origins with `0.025s` simulated server latency, `0.01s` per-host polite delay, `robots.txt` enabled):
+`benchmark.py` supports two modes (`--mode local` and `--mode live`), writing to separate output files so live runs never overwrite local results:
 
-- **Python**: `3.14.7`
-- **OS**: `Windows-11-10.0.26300-SP0`
-- **CPU**: `12th Gen Intel(R) Core(TM) i5-1245U` (`12` logical cores)
-- **RAM**: `15.64 GiB`
+- **Local mode (default):** Controlled, repeatable cluster of `10` local `ThreadingHTTPServer` origins (`0.03s` simulated latency, `0.01s` polite delay, `robots.txt` enabled). Writes `benchmark_results.csv`, `benchmark_system_info.json`, and `benchmark_plot.png`.
+  ```bash
+  python benchmark.py
+  ```
+- **Live mode:** Real public HTTPS URLs from `--urls-file` (default `sample_urls.txt`, `0.1s` polite delay, `robots.txt` enabled, `workers <= 8`). Performs an untimed DNS/TLS warm-up and shuffles configuration order per repetition to avoid network-drift bias. Writes `benchmark_live_results.csv`, `benchmark_live_system_info.json`, and `benchmark_live_plot.png`.
+  ```bash
+  python benchmark.py --mode live --urls-file sample_urls.txt
+  ```
+- **Quick live demo (faster for class/viva demos):**
+  ```bash
+  python benchmark.py --mode live --sizes 10 30 --reps 2
+  ```
 
-Per Assignment 1 Section 7, speedup is computed against the true sequential baseline `S(p) = T_seq / T(p)`, and efficiency is `E(p) = S(p) / p` (`benchmark_results.csv` also records `speedup_vs_1_worker` to show thread-pool overhead).
+**Environment:** Python `3.14.7`, `Windows-11-10.0.26300-SP0`, `12th Gen Intel(R) Core(TM) i5-1245U` (`12` logical cores), `15.64 GiB` RAM. Speedup `S(p) = T_seq / T(p)`, efficiency `E(p) = S(p) / p` (Assignment 1 Section 7).
 
-| URLs | Mode | Workers (`p`) | Avg Time (s) | Std Dev (s) | Speedup `S(p) = T_seq / T(p)` | Efficiency `E(p) = S(p) / p` |
+### Investigation of Earlier >100% Local Efficiency
+
+An initial version of `benchmark.py` produced local speedups up to `9.23x` on `8` workers (`115%–117%` efficiency). Profiling isolated the true root causes:
+1. **`Connection: close` socket churn in `BenchmarkHandler`:** The local test server originally sent `Connection: close`, disabling HTTP/1.1 persistent connections in `requests.Session`. Every single URL (plus `/robots.txt`) had to open a fresh loopback TCP connection and spawn a new `ThreadingHTTPServer` thread (`~46ms/req` sequentially vs. `~32–36ms/req` with HTTP/1.1 `keep-alive`).
+2. **Cold start & fixed execution order:** Sequential runs executed cold first without an untimed warm-up or repetition shuffling.
+3. **Timer resolution ruled out:** Direct measurement of `time.sleep(0.025)` on this Windows host gave `mean = 25.75ms, std = 0.62ms` across 50 samples, proving Windows timer quantization was *not* the cause.
+
+After switching `BenchmarkHandler` to HTTP/1.1 persistent connections (`keep-alive`), adding an untimed warm-up, and shuffling configuration order per repetition, all multi-worker local efficiencies dropped below `100%` (`62.87%–98.84%`).
+
+### Local Benchmark Results (`python benchmark.py`, 5 reps)
+
+| URLs | Mode | Workers (`p`) | Avg Time (s) | Std Dev (s) | Speedup `S(p)` | Efficiency `E(p)` |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| 10 | sequential | 1 | 0.5971 | 0.0232 | 1.00x | 100.00% |
-| 10 | parallel | 1 | 0.5865 | 0.0475 | 1.02x | 101.81% |
-| 10 | parallel | 2 | 0.2890 | 0.0210 | 2.07x | 103.30% |
-| 10 | parallel | 4 | 0.1268 | 0.0129 | 4.71x | 117.76% |
-| 10 | parallel | 8 | 0.1064 | 0.0099 | 5.61x | 70.12% |
-| 30 | sequential | 1 | 1.4652 | 0.0479 | 1.00x | 100.00% |
-| 30 | parallel | 1 | 1.4588 | 0.0774 | 1.00x | 100.44% |
-| 30 | parallel | 2 | 0.6962 | 0.0576 | 2.10x | 105.23% |
-| 30 | parallel | 4 | 0.3332 | 0.0274 | 4.40x | 109.94% |
-| 30 | parallel | 8 | 0.1636 | 0.0056 | 8.95x | 111.92% |
-| 60 | sequential | 1 | 2.8736 | 0.0779 | 1.00x | 100.00% |
-| 60 | parallel | 1 | 2.7267 | 0.0632 | 1.05x | 105.39% |
-| 60 | parallel | 2 | 1.4034 | 0.0495 | 2.05x | 102.38% |
-| 60 | parallel | 4 | 0.6194 | 0.0368 | 4.64x | 115.98% |
-| 60 | parallel | 8 | 0.3114 | 0.0119 | 9.23x | 115.33% |
-| 100 | sequential | 1 | 4.5543 | 0.1028 | 1.00x | 100.00% |
-| 100 | parallel | 1 | 4.6496 | 0.1281 | 0.98x | 97.95% |
-| 100 | parallel | 2 | 2.2782 | 0.0435 | 2.00x | 99.95% |
-| 100 | parallel | 4 | 1.0126 | 0.0317 | 4.50x | 112.44% |
-| 100 | parallel | 8 | 0.4944 | 0.0162 | 9.21x | 115.15% |
+| 10 | sequential | 1 | 0.4922 | 0.0204 | 1.00x | 100.00% |
+| 10 | parallel | 1 | 0.4932 | 0.0264 | 1.00x | 99.80% |
+| 10 | parallel | 2 | 0.2507 | 0.0222 | 1.96x | 98.15% |
+| 10 | parallel | 4 | 0.1369 | 0.0162 | 3.60x | 89.89% |
+| 10 | parallel | 8 | 0.0978 | 0.0091 | 5.03x | 62.87% |
+| 30 | sequential | 1 | 1.1487 | 0.0101 | 1.00x | 100.00% |
+| 30 | parallel | 1 | 1.1552 | 0.0189 | 0.99x | 99.44% |
+| 30 | parallel | 2 | 0.6102 | 0.0245 | 1.88x | 94.13% |
+| 30 | parallel | 4 | 0.3288 | 0.0140 | 3.49x | 87.35% |
+| 30 | parallel | 8 | 0.1798 | 0.0071 | 6.39x | 79.87% |
+| 60 | sequential | 1 | 2.1561 | 0.0278 | 1.00x | 100.00% |
+| 60 | parallel | 1 | 2.1478 | 0.0140 | 1.00x | 100.38% |
+| 60 | parallel | 2 | 1.1060 | 0.0242 | 1.95x | 97.47% |
+| 60 | parallel | 4 | 0.6063 | 0.0220 | 3.56x | 88.90% |
+| 60 | parallel | 8 | 0.3435 | 0.0123 | 6.28x | 78.45% |
+| 100 | sequential | 1 | 3.4875 | 0.0256 | 1.00x | 100.00% |
+| 100 | parallel | 1 | 3.5007 | 0.0294 | 1.00x | 99.62% |
+| 100 | parallel | 2 | 1.7641 | 0.0621 | 1.98x | 98.84% |
+| 100 | parallel | 4 | 0.9746 | 0.0300 | 3.58x | 89.46% |
+| 100 | parallel | 8 | 0.5293 | 0.0095 | 6.59x | 82.36% |
 
-![Execution Time and Speedup vs. Worker Count](benchmark_plot.png)
+![Local Benchmark Plot](benchmark_plot.png)
 
-**Observations:**
-- For `10` URLs at `8` workers, efficiency drops to `70.12%` (`5.61x` speedup) because `10` tasks cannot evenly occupy `8` threads (`8 + 2` wave imbalance) and thread-pool startup/teardown forms a larger fraction of total runtime.
-- For `30`, `60`, and `100` URLs, parallel execution scales strongly up to `8.95x–9.23x` at `8` workers. Mild super-linear efficiency (`>100%`) reflects Windows sleep-timer quantization and HTTP/session warmup variance across short runs.
+### Live Internet Benchmark Results (`--mode live --sizes 10 30 --reps 2 --timeout 6`)
+
+| URLs | Mode | Workers (`p`) | Avg Time (s) | Std Dev (s) | Speedup `S(p)` | Efficiency `E(p)` | Avg OK / Err |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| 10 | sequential | 1 | 15.1480 | 0.1360 | 1.00x | 100.00% | 10.0 / 0.0 |
+| 10 | parallel | 1 | 14.6446 | 1.0026 | 1.03x | 103.44% | 10.0 / 0.0 |
+| 10 | parallel | 2 | 13.0531 | 1.7897 | 1.16x | 58.02% | 10.0 / 0.0 |
+| 10 | parallel | 4 | 7.7360 | 2.5234 | 1.96x | 48.95% | 10.0 / 0.0 |
+| 10 | parallel | 8 | 6.8759 | 4.3345 | 2.20x | 27.54% | 10.0 / 0.0 |
+| 30 | sequential | 1 | 86.4182 | 20.5136 | 1.00x | 100.00% | 29.5 / 0.5 |
+| 30 | parallel | 1 | 80.6699 | 13.0794 | 1.07x | 107.13% | 28.5 / 1.5 |
+| 30 | parallel | 2 | 41.4340 | 4.9358 | 2.09x | 104.28% | 30.0 / 0.0 |
+| 30 | parallel | 4 | 33.5991 | 5.0434 | 2.57x | 64.30% | 30.0 / 0.0 |
+| 30 | parallel | 8 | 32.2852 | 16.3435 | 2.68x | 33.46% | 30.0 / 0.0 |
+
+![Live Internet Benchmark Plot](benchmark_live_plot.png)
+
+### Local vs. Live Comparison Summary
+
+| Metric (30 URLs) | Local (`0.03s` sim latency) | Live Internet (`--timeout 6`) | Why They Differ |
+| :--- | :--- | :--- | :--- |
+| Sequential Avg Time | `1.1487s` (`±0.0101s`) | `86.4182s` (`±20.5136s`) | Real TLS handshakes, WAN latency, and server variance dominate live runs |
+| 4-Worker Speedup | `3.49x` (`87.35%` eff.) | `2.57x` (`64.30%` eff.) | Slow outlier hosts and large HTML pages constrain live scaling |
+| 8-Worker Speedup | `6.39x` (`79.87%` eff.) | `2.68x` (`33.46%` eff.) | `html.spec.whatwg.org` (`69,468` links) creates a GIL/straggler floor near `~32s` |
+| Transient Failures | `0.0 / 30` | `0.0–1.5 / 30` | Live hosts occasionally exceed `6s` timeout; crawler records errors without crashing |
 
 ---
 

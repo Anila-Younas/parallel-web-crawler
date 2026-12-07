@@ -7,6 +7,7 @@
     "ram_gb": 15.64
   },
   "benchmark_config": {
+    "benchmark_mode": "local",
     "url_counts": [
       10,
       30,
@@ -20,7 +21,10 @@
       8
     ],
     "repetitions": 5,
+    "timeout_s": 5.0,
+    "min_delay_s": 0.01,
+    "respect_robots": true,
     "simulated_host_count": 10,
-    "simulated_server_latency_s": 0.025
+    "simulated_server_latency_s": 0.03
   }
 }
