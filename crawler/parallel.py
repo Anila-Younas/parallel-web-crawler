@@ -93,10 +93,13 @@ def crawl_entries_parallel(
 
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(_worker, entry) for entry in entries]
-            for future in as_completed(futures):
+            future_to_index = {
+                executor.submit(_worker, entry): idx
+                for idx, entry in enumerate(entries)
+            }
+            for future in as_completed(future_to_index):
                 record = future.result()
-                ordered_results[record.id - 1] = record
+                ordered_results[future_to_index[future]] = record
     finally:
         for session in created_sessions:
             session.close()

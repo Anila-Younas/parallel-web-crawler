@@ -1,9 +1,15 @@
 """Benchmark suite comparing sequential vs parallel ThreadPoolExecutor crawlers.
 
-Measures execution time with time.perf_counter() across 10, 30, 60, and 100 URLs
-for sequential baseline and 1, 2, 4, and 8 worker threads (5 repetitions each).
-Computes average times, speedup S(p) = T(1) / T(p), and efficiency E(p) = S(p) / p,
-saves metrics to CSV/JSON, records system specs, and plots time vs workers.
+Supports two modes:
+- local (default): reproducible cluster of local ThreadingHTTPServer origins
+  using HTTP/1.1 persistent connections (keep-alive).
+- live: real public HTTP/HTTPS URLs loaded from --urls-file (default
+  sample_urls.txt) with DNS/TLS warm-up, shuffled configuration order per
+  repetition, robots.txt compliance, and per-host polite delays.
+
+Measures execution time with time.perf_counter(), computes speedup
+S(p) = T_seq / T(p) and efficiency E(p) = S(p) / p, records system specs,
+saves CSV/JSON outputs, and plots time and speedup vs. worker count.
 """
 
 from __future__ import annotations
@@ -13,6 +19,7 @@ import csv
 import json
 import os
 import platform
+import random
 import statistics
 import tempfile
 import threading
@@ -30,14 +37,24 @@ import matplotlib  # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-from crawler.parallel import crawl_parallel  # noqa: E402
-from crawler.sequential import crawl_sequential  # noqa: E402
+from crawler.common import (  # noqa: E402
+    DEFAULT_DELAY,
+    UrlEntry,
+    load_urls,
+    write_results_csv,
+)
+from crawler.parallel import crawl_entries_parallel  # noqa: E402
+from crawler.sequential import crawl_entries_sequential  # noqa: E402
 
 URL_COUNTS: tuple[int, ...] = (10, 30, 60, 100)
 WORKER_COUNTS: tuple[int, ...] = (1, 2, 4, 8)
+MAX_WORKERS_LIMIT: int = 8
 DEFAULT_REPETITIONS: int = 5
-DEFAULT_SERVER_LATENCY: float = 0.025
+DEFAULT_SERVER_LATENCY: float = 0.03
 DEFAULT_HOST_COUNT: int = 10
+DEFAULT_LOCAL_TIMEOUT: float = 5.0
+DEFAULT_LIVE_TIMEOUT: float = 10.0
+DEFAULT_LOCAL_DELAY: float = 0.01
 
 
 def get_cpu_name() -> str:
@@ -68,6 +85,21 @@ def collect_system_info() -> dict[str, Any]:
     }
 
 
+def validate_worker_counts(worker_counts: Sequence[int]) -> list[int]:
+    """Validate worker counts (non-empty, each between 1 and MAX_WORKERS_LIMIT)."""
+    if not worker_counts:
+        raise ValueError("worker_counts must not be empty")
+    validated: list[int] = []
+    for workers in worker_counts:
+        if workers < 1 or workers > MAX_WORKERS_LIMIT:
+            raise ValueError(
+                f"worker count {workers} out of range: must be between 1 and {MAX_WORKERS_LIMIT}"
+            )
+        if workers not in validated:
+            validated.append(workers)
+    return validated
+
+
 def _make_benchmark_handler(latency_seconds: float) -> type[BaseHTTPRequestHandler]:
     class BenchmarkHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -95,7 +127,8 @@ def _make_benchmark_handler(latency_seconds: float) -> type[BaseHTTPRequestHandl
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
+                # Keep HTTP/1.1 persistent connections enabled so requests.Session
+                # reuses sockets fairly across both sequential and parallel modes.
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
@@ -133,58 +166,126 @@ class LocalBenchmarkCluster:
         for thread in self.threads:
             thread.join(timeout=2)
 
-    def build_urls(self, count: int) -> list[str]:
+    def build_entries(self, count: int) -> list[UrlEntry]:
         return [
-            f"{self.base_urls[idx % len(self.base_urls)]}/page/{idx + 1}"
+            UrlEntry(
+                id=idx + 1,
+                url=f"{self.base_urls[idx % len(self.base_urls)]}/page/{idx + 1}",
+            )
             for idx in range(count)
         ]
 
 
-def run_benchmarks(
+def default_output_paths(mode: str) -> tuple[Path, Path, Path]:
+    """Return (csv_path, info_path, plot_path) for the given benchmark mode."""
+    if mode == "live":
+        return (
+            Path("benchmark_live_results.csv"),
+            Path("benchmark_live_system_info.json"),
+            Path("benchmark_live_plot.png"),
+        )
+    return (
+        Path("benchmark_results.csv"),
+        Path("benchmark_system_info.json"),
+        Path("benchmark_plot.png"),
+    )
+
+
+def _run_single_timed_crawl(
+    entries: Sequence[UrlEntry],
+    crawl_csv: Path,
     *,
-    url_counts: Sequence[int] = URL_COUNTS,
-    worker_counts: Sequence[int] = WORKER_COUNTS,
-    repetitions: int = DEFAULT_REPETITIONS,
-    server_latency: float = DEFAULT_SERVER_LATENCY,
-    host_count: int = DEFAULT_HOST_COUNT,
-    min_delay: float = 0.01,
-    timeout: float = 5.0,
-    output_csv: Path = Path("benchmark_results.csv"),
-    output_info: Path = Path("benchmark_system_info.json"),
-    output_plot: Path = Path("benchmark_plot.png"),
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Run all benchmark configurations and write CSV, JSON, and PNG plot."""
-    system_info = collect_system_info()
+    mode_key: str,
+    workers: int,
+    timeout: float,
+    min_delay: float,
+) -> tuple[float, int, int]:
+    """Run one timed crawl (including CSV write) and return (elapsed, ok, err)."""
+    start = time.perf_counter()
+    if mode_key == "sequential":
+        results = crawl_entries_sequential(
+            entries,
+            timeout=timeout,
+            min_delay=min_delay,
+            respect_robots=True,
+        )
+    else:
+        results = crawl_entries_parallel(
+            entries,
+            max_workers=workers,
+            timeout=timeout,
+            min_delay=min_delay,
+            respect_robots=True,
+        )
+    write_results_csv(crawl_csv, results)
+    elapsed = time.perf_counter() - start
+    succeeded = sum(1 for item in results if not item.error)
+    failed = len(results) - succeeded
+    return elapsed, succeeded, failed
+
+
+def _benchmark_entry_groups(
+    size_to_entries: dict[int, list[UrlEntry]],
+    *,
+    worker_counts: Sequence[int],
+    repetitions: int,
+    timeout: float,
+    min_delay: float,
+) -> list[dict[str, Any]]:
+    """Run warmed-up, order-alternated benchmarks across all URL sizes."""
     rows: list[dict[str, Any]] = []
 
-    with (
-        LocalBenchmarkCluster(host_count, server_latency) as cluster,
-        tempfile.TemporaryDirectory() as tmp_dir,
-    ):
+    with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
 
-        for count in url_counts:
-            urls_file = tmp_path / f"urls_{count}.txt"
-            urls_file.write_text(
-                "\n".join(cluster.build_urls(count)) + "\n", encoding="utf-8"
-            )
+        for count, entries in size_to_entries.items():
             crawl_csv = tmp_path / f"results_{count}.csv"
 
-            # Sequential baseline
-            seq_times: list[float] = []
-            for _ in range(repetitions):
-                start = time.perf_counter()
-                crawl_sequential(
-                    urls_file,
-                    crawl_csv,
-                    timeout=timeout,
-                    min_delay=min_delay,
-                    respect_robots=True,
-                )
-                seq_times.append(time.perf_counter() - start)
+            # Untimed warm-up (DNS/TLS/imports/local socket buffers) before timing
+            # so the first timed configuration never absorbs cold-start bias.
+            warmup_workers = min(MAX_WORKERS_LIMIT, max(1, len(entries)))
+            _ = crawl_entries_parallel(
+                entries,
+                max_workers=warmup_workers,
+                timeout=timeout,
+                min_delay=min_delay,
+                respect_robots=True,
+            )
 
+            configs: list[tuple[str, int]] = [("sequential", 1)] + [
+                ("parallel", w) for w in worker_counts
+            ]
+            timings: dict[tuple[str, int], list[float]] = {cfg: [] for cfg in configs}
+            success_counts: dict[tuple[str, int], list[int]] = {
+                cfg: [] for cfg in configs
+            }
+            error_counts: dict[tuple[str, int], list[int]] = {
+                cfg: [] for cfg in configs
+            }
+
+            rng = random.Random(42 + count)
+            for _ in range(repetitions):
+                round_order = list(configs)
+                rng.shuffle(round_order)
+                for mode_key, workers in round_order:
+                    elapsed, ok_cnt, err_cnt = _run_single_timed_crawl(
+                        entries,
+                        crawl_csv,
+                        mode_key=mode_key,
+                        workers=workers,
+                        timeout=timeout,
+                        min_delay=min_delay,
+                    )
+                    timings[(mode_key, workers)].append(elapsed)
+                    success_counts[(mode_key, workers)].append(ok_cnt)
+                    error_counts[(mode_key, workers)].append(err_cnt)
+
+            seq_times = timings[("sequential", 1)]
             seq_avg = statistics.mean(seq_times)
             seq_std = statistics.stdev(seq_times) if len(seq_times) > 1 else 0.0
+            seq_ok_avg = statistics.mean(success_counts[("sequential", 1)])
+            seq_err_avg = statistics.mean(error_counts[("sequential", 1)])
+
             rows.append(
                 {
                     "url_count": count,
@@ -198,37 +299,31 @@ def run_benchmarks(
                     "speedup": 1.0,
                     "efficiency": 1.0,
                     "speedup_vs_1_worker": 1.0,
+                    "avg_success": round(seq_ok_avg, 2),
+                    "avg_errors": round(seq_err_avg, 2),
                 }
             )
-            print(f"[{count:3d} URLs] sequential   avg={seq_avg:.4f}s")
+            print(
+                f"[{count:3d} URLs] sequential   avg={seq_avg:.4f}s "
+                f"std={seq_std:.4f}s ok={seq_ok_avg:.1f}/{count} err={seq_err_avg:.1f}"
+            )
 
-            # Parallel configurations (1, 2, 4, 8 workers)
-            t1_parallel: float | None = None
+            t1_parallel = (
+                statistics.mean(timings[("parallel", 1)])
+                if ("parallel", 1) in timings
+                else seq_avg
+            )
+
             for workers in worker_counts:
-                par_times: list[float] = []
-                for _ in range(repetitions):
-                    start = time.perf_counter()
-                    crawl_parallel(
-                        urls_file,
-                        crawl_csv,
-                        max_workers=workers,
-                        timeout=timeout,
-                        min_delay=min_delay,
-                        respect_robots=True,
-                    )
-                    par_times.append(time.perf_counter() - start)
-
+                par_times = timings[("parallel", workers)]
                 par_avg = statistics.mean(par_times)
                 par_std = statistics.stdev(par_times) if len(par_times) > 1 else 0.0
-                if workers == 1:
-                    t1_parallel = par_avg
+                par_ok_avg = statistics.mean(success_counts[("parallel", workers)])
+                par_err_avg = statistics.mean(error_counts[("parallel", workers)])
 
-                # Per Assignment 1 Section 7, S(p) = T(1) / T(p) where T(1) is
-                # the true sequential baseline, with 1-worker speedup also kept.
                 speedup = seq_avg / par_avg
                 efficiency = speedup / workers
-                baseline_pool = t1_parallel if t1_parallel is not None else seq_avg
-                speedup_vs_1_worker = baseline_pool / par_avg
+                speedup_vs_1_worker = t1_parallel / par_avg
 
                 rows.append(
                     {
@@ -243,17 +338,119 @@ def run_benchmarks(
                         "speedup": round(speedup, 4),
                         "efficiency": round(efficiency, 4),
                         "speedup_vs_1_worker": round(speedup_vs_1_worker, 4),
+                        "avg_success": round(par_ok_avg, 2),
+                        "avg_errors": round(par_err_avg, 2),
                     }
                 )
                 print(
                     f"[{count:3d} URLs] workers={workers:<4d} "
-                    f"avg={par_avg:.4f}s  S({workers})={speedup:.2f}x  "
-                    f"E({workers})={efficiency:.2%}"
+                    f"avg={par_avg:.4f}s std={par_std:.4f}s "
+                    f"S({workers})={speedup:.2f}x E({workers})={efficiency:.2%} "
+                    f"ok={par_ok_avg:.1f}/{count} err={par_err_avg:.1f}"
                 )
 
-    _write_benchmark_csv(output_csv, rows)
-    _write_system_info(output_info, system_info, repetitions, server_latency, host_count)
-    _plot_results(output_plot, rows, url_counts, worker_counts, system_info)
+    return rows
+
+
+def run_benchmarks(
+    *,
+    mode: str = "local",
+    urls_file: str | Path = Path("sample_urls.txt"),
+    url_counts: Sequence[int] = URL_COUNTS,
+    worker_counts: Sequence[int] = WORKER_COUNTS,
+    repetitions: int = DEFAULT_REPETITIONS,
+    server_latency: float = DEFAULT_SERVER_LATENCY,
+    host_count: int = DEFAULT_HOST_COUNT,
+    min_delay: float | None = None,
+    timeout: float | None = None,
+    output_csv: Path | None = None,
+    output_info: Path | None = None,
+    output_plot: Path | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run benchmarks in 'local' or 'live' mode and write CSV, JSON, and PNG."""
+    if mode not in {"local", "live"}:
+        raise ValueError(f"Unsupported mode: {mode!r} (expected 'local' or 'live')")
+    if repetitions < 1:
+        raise ValueError("repetitions must be at least 1")
+
+    validated_workers = validate_worker_counts(worker_counts)
+    default_csv, default_info, default_plot = default_output_paths(mode)
+    csv_path = output_csv if output_csv is not None else default_csv
+    info_path = output_info if output_info is not None else default_info
+    plot_path = output_plot if output_plot is not None else default_plot
+
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else (DEFAULT_LIVE_TIMEOUT if mode == "live" else DEFAULT_LOCAL_TIMEOUT)
+    )
+    effective_delay = (
+        min_delay
+        if min_delay is not None
+        else (DEFAULT_DELAY if mode == "live" else DEFAULT_LOCAL_DELAY)
+    )
+
+    system_info = collect_system_info()
+    active_sizes: list[int] = []
+
+    if mode == "local":
+        active_sizes = [s for s in url_counts if s > 0]
+        with LocalBenchmarkCluster(host_count, server_latency) as cluster:
+            size_to_entries = {
+                count: cluster.build_entries(count) for count in active_sizes
+            }
+            rows = _benchmark_entry_groups(
+                size_to_entries,
+                worker_counts=validated_workers,
+                repetitions=repetitions,
+                timeout=effective_timeout,
+                min_delay=effective_delay,
+            )
+    else:
+        all_entries = load_urls(urls_file)
+        available = len(all_entries)
+        size_to_entries = {}
+        for count in url_counts:
+            if count <= 0:
+                continue
+            if count > available:
+                print(
+                    f"WARNING: Skipping size {count}: only {available} unique URL(s) "
+                    f"available in {urls_file}."
+                )
+                continue
+            active_sizes.append(count)
+            size_to_entries[count] = all_entries[:count]
+
+        if not size_to_entries:
+            raise ValueError(
+                f"No requested sizes ({list(url_counts)}) fit within {available} "
+                f"available URLs in {urls_file}."
+            )
+
+        rows = _benchmark_entry_groups(
+            size_to_entries,
+            worker_counts=validated_workers,
+            repetitions=repetitions,
+            timeout=effective_timeout,
+            min_delay=effective_delay,
+        )
+
+    _write_benchmark_csv(csv_path, rows)
+    _write_system_info(
+        info_path,
+        system_info,
+        mode=mode,
+        active_sizes=active_sizes,
+        worker_counts=validated_workers,
+        repetitions=repetitions,
+        timeout=effective_timeout,
+        min_delay=effective_delay,
+        server_latency=server_latency if mode == "local" else None,
+        host_count=host_count if mode == "local" else None,
+        urls_file=str(urls_file) if mode == "live" else None,
+    )
+    _plot_results(plot_path, rows, active_sizes, validated_workers, system_info, mode)
 
     return system_info, rows
 
@@ -271,6 +468,8 @@ def _write_benchmark_csv(output_csv: Path, rows: Sequence[dict[str, Any]]) -> No
         "speedup",
         "efficiency",
         "speedup_vs_1_worker",
+        "avg_success",
+        "avg_errors",
     ]
     with output_csv.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -281,19 +480,35 @@ def _write_benchmark_csv(output_csv: Path, rows: Sequence[dict[str, Any]]) -> No
 def _write_system_info(
     output_info: Path,
     system_info: dict[str, Any],
+    *,
+    mode: str,
+    active_sizes: Sequence[int],
+    worker_counts: Sequence[int],
     repetitions: int,
-    server_latency: float,
-    host_count: int,
+    timeout: float,
+    min_delay: float,
+    server_latency: float | None,
+    host_count: int | None,
+    urls_file: str | None,
 ) -> None:
+    config: dict[str, Any] = {
+        "benchmark_mode": mode,
+        "url_counts": list(active_sizes),
+        "worker_counts": list(worker_counts),
+        "repetitions": repetitions,
+        "timeout_s": timeout,
+        "min_delay_s": min_delay,
+        "respect_robots": True,
+    }
+    if mode == "local":
+        config["simulated_host_count"] = host_count
+        config["simulated_server_latency_s"] = server_latency
+    else:
+        config["urls_file"] = urls_file
+
     payload = {
         "system": system_info,
-        "benchmark_config": {
-            "url_counts": list(URL_COUNTS),
-            "worker_counts": list(WORKER_COUNTS),
-            "repetitions": repetitions,
-            "simulated_host_count": host_count,
-            "simulated_server_latency_s": server_latency,
-        },
+        "benchmark_config": config,
     }
     output_info.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -304,6 +519,7 @@ def _plot_results(
     url_counts: Sequence[int],
     worker_counts: Sequence[int],
     system_info: dict[str, Any],
+    mode: str,
 ) -> None:
     fig, (ax_time, ax_speedup) = plt.subplots(1, 2, figsize=(12, 5), dpi=150)
 
@@ -338,14 +554,15 @@ def _plot_results(
         label="Ideal S(p) = p",
     )
 
-    ax_time.set_title("Execution Time vs. Worker Count")
+    mode_label = "LIVE internet" if mode == "live" else "LOCAL simulated servers"
+    ax_time.set_title(f"Execution Time vs. Workers ({mode_label})")
     ax_time.set_xlabel("Workers (p)  [dotted = sequential baseline]")
     ax_time.set_ylabel("Average Time (seconds)")
     ax_time.set_xticks(list(worker_counts))
     ax_time.grid(True, linestyle="--", alpha=0.4)
     ax_time.legend()
 
-    ax_speedup.set_title("Speedup S(p) = T_seq / T(p) vs. Worker Count")
+    ax_speedup.set_title(f"Speedup S(p) = T_seq / T(p) ({mode_label})")
     ax_speedup.set_xlabel("Workers (p)")
     ax_speedup.set_ylabel("Speedup S(p)")
     ax_speedup.set_xticks(list(worker_counts))
@@ -353,7 +570,7 @@ def _plot_results(
     ax_speedup.legend()
 
     fig.suptitle(
-        f"CSC-440 Parallel Web Crawler Benchmark | "
+        f"CSC-440 Parallel Web Crawler Benchmark — {mode_label} | "
         f"Python {system_info['python_version']} | {system_info['os']} | "
         f"{system_info['cpu']} | {system_info['ram_gb']} GiB RAM",
         fontsize=9.5,
@@ -363,25 +580,93 @@ def _plot_results(
     plt.close(fig)
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for benchmark.py."""
     parser = argparse.ArgumentParser(description="Run CSC-440 web crawler benchmarks.")
-    parser.add_argument("--repetitions", type=int, default=DEFAULT_REPETITIONS)
-    parser.add_argument("--latency", type=float, default=DEFAULT_SERVER_LATENCY)
-    parser.add_argument("--hosts", type=int, default=DEFAULT_HOST_COUNT)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--mode",
+        choices=["local", "live"],
+        default="local",
+        help="Benchmark against local simulated servers (default) or live internet URLs.",
+    )
+    parser.add_argument(
+        "--urls-file",
+        default="sample_urls.txt",
+        help="Input URL file used in --mode live (default: sample_urls.txt).",
+    )
+    parser.add_argument(
+        "--sizes",
+        nargs="+",
+        type=int,
+        default=list(URL_COUNTS),
+        help="URL batch sizes to benchmark (default: 10 30 60 100).",
+    )
+    parser.add_argument(
+        "--workers",
+        nargs="+",
+        type=int,
+        default=list(WORKER_COUNTS),
+        help=f"Worker counts to benchmark, max {MAX_WORKERS_LIMIT} (default: 1 2 4 8).",
+    )
+    parser.add_argument(
+        "--reps",
+        "--repetitions",
+        dest="reps",
+        type=int,
+        default=DEFAULT_REPETITIONS,
+        help=f"Repetitions per configuration (default: {DEFAULT_REPETITIONS}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help=(
+            f"Per-request timeout in seconds (default: {DEFAULT_LOCAL_TIMEOUT} local, "
+            f"{DEFAULT_LIVE_TIMEOUT} live)."
+        ),
+    )
+    parser.add_argument(
+        "--latency",
+        type=float,
+        default=DEFAULT_SERVER_LATENCY,
+        help=f"Simulated server latency in local mode (default: {DEFAULT_SERVER_LATENCY}s).",
+    )
+    parser.add_argument(
+        "--hosts",
+        type=int,
+        default=DEFAULT_HOST_COUNT,
+        help=f"Simulated origin server count in local mode (default: {DEFAULT_HOST_COUNT}).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        validate_worker_counts(args.workers)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     system_info = collect_system_info()
     print("=== System Environment ===")
     for key, val in system_info.items():
         print(f"  {key}: {val}")
-    print("\n=== Running Benchmarks ===")
+    print(f"\n=== Running Benchmarks ({args.mode.upper()} mode) ===")
 
     run_benchmarks(
-        repetitions=args.repetitions,
+        mode=args.mode,
+        urls_file=args.urls_file,
+        url_counts=args.sizes,
+        worker_counts=args.workers,
+        repetitions=args.reps,
         server_latency=args.latency,
         host_count=args.hosts,
+        timeout=args.timeout,
     )
-    print("\nSaved benchmark_results.csv, benchmark_system_info.json, and benchmark_plot.png.")
+
+    csv_path, info_path, plot_path = default_output_paths(args.mode)
+    print(f"\nSaved {csv_path}, {info_path}, and {plot_path}.")
 
 
 if __name__ == "__main__":
