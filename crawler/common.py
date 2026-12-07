@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -60,10 +60,61 @@ CSV_FIELDNAMES: tuple[str, ...] = (
 DEFAULT_TIMEOUT: float = 10.0
 DEFAULT_DELAY: float = 0.1
 DEFAULT_RETRIES: int = 0
+DEFAULT_DEPTH: int = 0
+DEFAULT_MAX_PAGES: int = 200
+DEFAULT_MAX_PER_HOST: int = 50
 DEFAULT_USER_AGENT: str = "CSC440ParallelCrawler/1.0"
 HTML_CONTENT_TYPES: frozenset[str] = frozenset({"text/html", "application/xhtml+xml"})
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+BINARY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".7z",
+        ".avi",
+        ".bin",
+        ".bmp",
+        ".bz2",
+        ".css",
+        ".csv",
+        ".dmg",
+        ".doc",
+        ".docx",
+        ".eot",
+        ".exe",
+        ".gif",
+        ".gz",
+        ".ico",
+        ".iso",
+        ".jpeg",
+        ".jpg",
+        ".js",
+        ".json",
+        ".mov",
+        ".mp3",
+        ".mp4",
+        ".msi",
+        ".otf",
+        ".pdf",
+        ".png",
+        ".ppt",
+        ".pptx",
+        ".rar",
+        ".svg",
+        ".tar",
+        ".tgz",
+        ".ttf",
+        ".wav",
+        ".webm",
+        ".webp",
+        ".woff",
+        ".woff2",
+        ".xls",
+        ".xlsx",
+        ".xml",
+        ".xz",
+        ".zip",
+    }
+)
 BS4_PARSER: str = "lxml" if importlib.util.find_spec("lxml") is not None else "html.parser"
 
 
@@ -250,6 +301,138 @@ def validate_url(url: str) -> tuple[bool, str]:
         return False, f"Invalid URL: {exc}"
 
     return True, ""
+
+
+def normalize_url(url: str) -> str | None:
+    """Normalize an HTTP/HTTPS URL (strip #fragment, lowercase scheme/host).
+
+    Returns None if the URL is not a valid HTTP/HTTPS URL.
+    """
+    raw = url.strip()
+    is_valid, _ = validate_url(raw)
+    if not is_valid:
+        return None
+
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        netloc = host
+    elif port is not None:
+        netloc = f"{host}:{port}"
+    else:
+        netloc = host
+
+    path = parsed.path or "/"
+    return urlunsplit((scheme, netloc, path, parsed.query, ""))
+
+
+def is_binary_url(url: str) -> bool:
+    """Return True if the URL path ends with a common binary/asset extension."""
+    path = urlsplit(url).path.lower()
+    dot_idx = path.rfind(".")
+    slash_idx = path.rfind("/")
+    if dot_idx == -1 or dot_idx < slash_idx:
+        return False
+    return path[dot_idx:] in BINARY_EXTENSIONS
+
+
+def prepare_bfs_state(
+    entries: Sequence[UrlEntry],
+    *,
+    max_pages: int,
+    max_per_host: int,
+) -> tuple[list[UrlEntry], set[str], set[str], dict[str, int]]:
+    """Initialize main-thread-only BFS frontier, visited set, seed hosts, and host counts."""
+    seed_frontier: list[UrlEntry] = []
+    visited: set[str] = set()
+    seed_hosts: set[str] = set()
+    host_counts: dict[str, int] = {}
+
+    for entry in entries:
+        if len(seed_frontier) >= max_pages:
+            break
+        norm = normalize_url(entry.url)
+        if norm is not None:
+            if norm in visited:
+                continue
+            host = urlsplit(norm).netloc.lower()
+            if host_counts.get(host, 0) >= max_per_host:
+                continue
+            visited.add(norm)
+            seed_hosts.add(host)
+            host_counts[host] = host_counts.get(host, 0) + 1
+        seed_frontier.append(
+            UrlEntry(
+                id=len(seed_frontier) + 1,
+                url=entry.url,
+                depth=0,
+                parent_url="",
+            )
+        )
+
+    return seed_frontier, visited, seed_hosts, host_counts
+
+
+def build_next_bfs_frontier(
+    level_results: Sequence[CrawlResult],
+    *,
+    next_depth: int,
+    next_id_start: int,
+    visited: set[str],
+    seed_hosts: set[str],
+    host_counts: dict[str, int],
+    max_pages: int,
+    same_domain: bool,
+    max_per_host: int,
+) -> list[UrlEntry]:
+    """Build the next deterministic BFS level on the main thread."""
+    next_frontier: list[UrlEntry] = []
+
+    for record in level_results:
+        # Also record final redirected URL in visited so we do not re-crawl it.
+        if record.final_url:
+            norm_final = normalize_url(record.final_url)
+            if norm_final is not None:
+                visited.add(norm_final)
+
+        if next_id_start + len(next_frontier) - 1 >= max_pages:
+            break
+
+        parent = record.final_url or record.url
+        for link in record.links:
+            if next_id_start + len(next_frontier) - 1 >= max_pages:
+                break
+            raw_target = link.get("url")
+            if not isinstance(raw_target, str):
+                continue
+            norm = normalize_url(raw_target)
+            if norm is None or is_binary_url(norm):
+                continue
+            if norm in visited:
+                continue
+
+            host = urlsplit(norm).netloc.lower()
+            if same_domain and host not in seed_hosts:
+                continue
+            if host_counts.get(host, 0) >= max_per_host:
+                continue
+
+            visited.add(norm)
+            host_counts[host] = host_counts.get(host, 0) + 1
+            next_frontier.append(
+                UrlEntry(
+                    id=next_id_start + len(next_frontier),
+                    url=norm,
+                    depth=next_depth,
+                    parent_url=parent,
+                )
+            )
+
+    return next_frontier
 
 
 def load_urls(file_path: str | Path) -> list[UrlEntry]:

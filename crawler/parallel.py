@@ -7,8 +7,8 @@ Reference notes:
 - Unlike references/erikvanzijst-gist/mt.py (which shares one requests.Session
   and mutates shared state under a lock), each worker thread uses its own
   thread-local requests.Session and returns a single immutable CrawlResult.
-  The main thread collects all futures, indexes results in deterministic order,
-  and writes CSV/JSONL/HTML files once at the end.
+  Only the main thread owns the visited set, the BFS frontier, deterministic
+  ordering, and final CSV/JSONL/HTML file writing.
 """
 
 from __future__ import annotations
@@ -25,6 +25,9 @@ import requests
 
 from crawler.common import (
     DEFAULT_DELAY,
+    DEFAULT_DEPTH,
+    DEFAULT_MAX_PAGES,
+    DEFAULT_MAX_PER_HOST,
     DEFAULT_RETRIES,
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
@@ -33,8 +36,10 @@ from crawler.common import (
     RobotsPolicyCache,
     UrlEntry,
     build_cli_summary,
+    build_next_bfs_frontier,
     crawl_url,
     load_urls,
+    prepare_bfs_state,
     write_crawl_outputs,
 )
 
@@ -49,16 +54,27 @@ def crawl_entries_parallel(
     respect_robots: bool = True,
     user_agent: str = DEFAULT_USER_AGENT,
     save_html: bool = False,
+    max_depth: int = DEFAULT_DEPTH,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    same_domain: bool = True,
+    max_per_host: int = DEFAULT_MAX_PER_HOST,
 ) -> list[CrawlResult]:
-    """Crawl pre-loaded URL entries concurrently using a thread pool.
+    """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
 
-    Workers never write to CSV/JSONL/HTML or shared result lists; each worker
-    returns one immutable CrawlResult and the main thread places records in order.
+    Workers never write to CSV/JSONL/HTML or mutate shared visited/frontier state.
+    Only the main thread collects results, updates visited, builds the next BFS
+    frontier in deterministic discovery order, and writes output files once.
     """
     if max_workers < 1:
         raise ValueError("max_workers must be at least 1")
     if max_workers > 8:
         raise ValueError("max_workers must not exceed 8")
+    if max_depth < 0:
+        raise ValueError("max_depth must be >= 0")
+    if max_pages < 1:
+        raise ValueError("max_pages must be >= 1")
+    if max_per_host < 1:
+        raise ValueError("max_per_host must be >= 1")
     if not entries:
         return []
 
@@ -93,22 +109,54 @@ def crawl_entries_parallel(
             save_html=save_html,
         )
 
-    ordered_results: list[CrawlResult | None] = [None] * len(entries)
+    if max_depth == 0:
+        frontier = list(entries)
+        visited: set[str] = set()
+        seed_hosts: set[str] = set()
+        host_counts: dict[str, int] = {}
+    else:
+        frontier, visited, seed_hosts, host_counts = prepare_bfs_state(
+            entries, max_pages=max_pages, max_per_host=max_per_host
+        )
+
+    all_results: list[CrawlResult] = []
 
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_index = {
-                executor.submit(_worker, entry): idx
-                for idx, entry in enumerate(entries)
-            }
-            for future in as_completed(future_to_index):
-                record = future.result()
-                ordered_results[future_to_index[future]] = record
+            for depth in range(max_depth + 1):
+                if not frontier:
+                    break
+                ordered_level: list[CrawlResult | None] = [None] * len(frontier)
+                future_to_index = {
+                    executor.submit(_worker, entry): idx
+                    for idx, entry in enumerate(frontier)
+                }
+                for future in as_completed(future_to_index):
+                    record = future.result()
+                    ordered_level[future_to_index[future]] = record
+
+                level_results = [r for r in ordered_level if r is not None]
+                all_results.extend(level_results)
+
+                if depth >= max_depth or len(all_results) >= max_pages:
+                    break
+
+                frontier = build_next_bfs_frontier(
+                    level_results,
+                    next_depth=depth + 1,
+                    next_id_start=len(all_results) + 1,
+                    visited=visited,
+                    seed_hosts=seed_hosts,
+                    host_counts=host_counts,
+                    max_pages=max_pages,
+                    same_domain=same_domain,
+                    max_per_host=max_per_host,
+                )
     finally:
         for session in created_sessions:
             session.close()
 
-    return [record for record in ordered_results if record is not None]
+    return all_results
 
 
 def crawl_parallel(
@@ -124,8 +172,12 @@ def crawl_parallel(
     pages_jsonl_path: str | Path | None = None,
     save_html: bool = False,
     html_dir: str | Path | None = None,
+    max_depth: int = DEFAULT_DEPTH,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    same_domain: bool = True,
+    max_per_host: int = DEFAULT_MAX_PER_HOST,
 ) -> list[CrawlResult]:
-    """Load URLs from input_path, crawl in parallel, and write CSV/JSONL outputs once."""
+    """Load URLs from input_path, crawl in parallel (optionally BFS), and write outputs."""
     entries = load_urls(input_path)
     results = crawl_entries_parallel(
         entries,
@@ -136,6 +188,10 @@ def crawl_parallel(
         respect_robots=respect_robots,
         user_agent=user_agent,
         save_html=save_html,
+        max_depth=max_depth,
+        max_pages=max_pages,
+        same_domain=same_domain,
+        max_per_host=max_per_host,
     )
     write_crawl_outputs(
         output_path,
@@ -167,6 +223,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--save-html",
         action="store_true",
         help="Save raw HTML files into a pages/ folder next to the CSV output.",
+    )
+    parser.add_argument(
+        "--depth",
+        type=int,
+        default=DEFAULT_DEPTH,
+        help=f"BFS link-following depth (default: {DEFAULT_DEPTH}, seed URLs only).",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=DEFAULT_MAX_PAGES,
+        help=f"Maximum total pages to crawl in BFS mode (default: {DEFAULT_MAX_PAGES}).",
+    )
+    parser.add_argument(
+        "--same-domain",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Restrict discovered BFS links to seed hostnames (default: enabled).",
+    )
+    parser.add_argument(
+        "--max-per-host",
+        type=int,
+        default=DEFAULT_MAX_PER_HOST,
+        help=f"Maximum URLs queued per host in BFS mode (default: {DEFAULT_MAX_PER_HOST}).",
     )
     parser.add_argument(
         "-w",
@@ -218,6 +298,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         respect_robots=not args.no_robots,
         pages_jsonl_path=args.pages_jsonl,
         save_html=args.save_html,
+        max_depth=args.depth,
+        max_pages=args.max_pages,
+        same_domain=args.same_domain,
+        max_per_host=args.max_per_host,
     )
     elapsed = time.perf_counter() - start
     print(build_cli_summary(results, elapsed))

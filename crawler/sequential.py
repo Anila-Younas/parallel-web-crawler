@@ -18,6 +18,9 @@ import requests
 
 from crawler.common import (
     DEFAULT_DELAY,
+    DEFAULT_DEPTH,
+    DEFAULT_MAX_PAGES,
+    DEFAULT_MAX_PER_HOST,
     DEFAULT_RETRIES,
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
@@ -26,8 +29,10 @@ from crawler.common import (
     RobotsPolicyCache,
     UrlEntry,
     build_cli_summary,
+    build_next_bfs_frontier,
     crawl_url,
     load_urls,
+    prepare_bfs_state,
     write_crawl_outputs,
 )
 
@@ -41,32 +46,74 @@ def crawl_entries_sequential(
     respect_robots: bool = True,
     user_agent: str = DEFAULT_USER_AGENT,
     save_html: bool = False,
+    max_depth: int = DEFAULT_DEPTH,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    same_domain: bool = True,
+    max_per_host: int = DEFAULT_MAX_PER_HOST,
 ) -> list[CrawlResult]:
-    """Crawl pre-loaded URL entries one by one on the calling thread."""
+    """Crawl URL entries sequentially, optionally expanding links via level-by-level BFS."""
+    if max_depth < 0:
+        raise ValueError("max_depth must be >= 0")
+    if max_pages < 1:
+        raise ValueError("max_pages must be >= 1")
+    if max_per_host < 1:
+        raise ValueError("max_per_host must be >= 1")
     if not entries:
         return []
 
     robots_cache = RobotsPolicyCache(user_agent=user_agent)
     rate_limiter = HostRateLimiter()
-    results: list[CrawlResult] = []
+
+    if max_depth == 0:
+        frontier = list(entries)
+        visited: set[str] = set()
+        seed_hosts: set[str] = set()
+        host_counts: dict[str, int] = {}
+    else:
+        frontier, visited, seed_hosts, host_counts = prepare_bfs_state(
+            entries, max_pages=max_pages, max_per_host=max_per_host
+        )
+
+    all_results: list[CrawlResult] = []
 
     with requests.Session() as session:
-        for entry in entries:
-            record = crawl_url(
-                entry,
-                session=session,
-                timeout=timeout,
-                min_delay=min_delay,
-                max_retries=max_retries,
-                respect_robots=respect_robots,
-                robots_cache=robots_cache,
-                rate_limiter=rate_limiter,
-                user_agent=user_agent,
-                save_html=save_html,
-            )
-            results.append(record)
+        for depth in range(max_depth + 1):
+            if not frontier:
+                break
+            level_results: list[CrawlResult] = []
+            for entry in frontier:
+                record = crawl_url(
+                    entry,
+                    session=session,
+                    timeout=timeout,
+                    min_delay=min_delay,
+                    max_retries=max_retries,
+                    respect_robots=respect_robots,
+                    robots_cache=robots_cache,
+                    rate_limiter=rate_limiter,
+                    user_agent=user_agent,
+                    save_html=save_html,
+                )
+                level_results.append(record)
 
-    return results
+            all_results.extend(level_results)
+
+            if depth >= max_depth or len(all_results) >= max_pages:
+                break
+
+            frontier = build_next_bfs_frontier(
+                level_results,
+                next_depth=depth + 1,
+                next_id_start=len(all_results) + 1,
+                visited=visited,
+                seed_hosts=seed_hosts,
+                host_counts=host_counts,
+                max_pages=max_pages,
+                same_domain=same_domain,
+                max_per_host=max_per_host,
+            )
+
+    return all_results
 
 
 def crawl_sequential(
@@ -81,8 +128,12 @@ def crawl_sequential(
     pages_jsonl_path: str | Path | None = None,
     save_html: bool = False,
     html_dir: str | Path | None = None,
+    max_depth: int = DEFAULT_DEPTH,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    same_domain: bool = True,
+    max_per_host: int = DEFAULT_MAX_PER_HOST,
 ) -> list[CrawlResult]:
-    """Load URLs from input_path, crawl sequentially, and write CSV/JSONL outputs."""
+    """Load URLs from input_path, crawl sequentially (optionally BFS), and write outputs."""
     entries = load_urls(input_path)
     results = crawl_entries_sequential(
         entries,
@@ -92,6 +143,10 @@ def crawl_sequential(
         respect_robots=respect_robots,
         user_agent=user_agent,
         save_html=save_html,
+        max_depth=max_depth,
+        max_pages=max_pages,
+        same_domain=same_domain,
+        max_per_host=max_per_host,
     )
     write_crawl_outputs(
         output_path,
@@ -123,6 +178,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--save-html",
         action="store_true",
         help="Save raw HTML files into a pages/ folder next to the CSV output.",
+    )
+    parser.add_argument(
+        "--depth",
+        type=int,
+        default=DEFAULT_DEPTH,
+        help=f"BFS link-following depth (default: {DEFAULT_DEPTH}, seed URLs only).",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=DEFAULT_MAX_PAGES,
+        help=f"Maximum total pages to crawl in BFS mode (default: {DEFAULT_MAX_PAGES}).",
+    )
+    parser.add_argument(
+        "--same-domain",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Restrict discovered BFS links to seed hostnames (default: enabled).",
+    )
+    parser.add_argument(
+        "--max-per-host",
+        type=int,
+        default=DEFAULT_MAX_PER_HOST,
+        help=f"Maximum URLs queued per host in BFS mode (default: {DEFAULT_MAX_PER_HOST}).",
     )
     parser.add_argument(
         "-t",
@@ -166,6 +245,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         respect_robots=not args.no_robots,
         pages_jsonl_path=args.pages_jsonl,
         save_html=args.save_html,
+        max_depth=args.depth,
+        max_pages=args.max_pages,
+        same_domain=args.same_domain,
+        max_per_host=args.max_per_host,
     )
     elapsed = time.perf_counter() - start
     print(build_cli_summary(results, elapsed))
