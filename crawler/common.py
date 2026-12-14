@@ -29,6 +29,7 @@ from urllib.robotparser import RobotFileParser
 import requests
 from bs4 import BeautifulSoup
 
+from crawler.events import EventCallback, EventEmitter, emit_event
 from crawler.render import (
     DEFAULT_RENDER_MODE,
     DEFAULT_RENDER_WORKERS,
@@ -582,10 +583,18 @@ class HostRateLimiter:
         self._lock = threading.Lock()
         self._next_allowed: dict[str, float] = {}
 
-    def wait_for_host(self, host_key: str, min_delay: float) -> None:
+    def wait_for_host(
+        self,
+        host_key: str,
+        min_delay: float,
+        *,
+        on_event: EventCallback | EventEmitter | None = None,
+        run_start_perf: float | None = None,
+        reason: str = "polite",
+    ) -> float:
         """Sleep if needed to maintain at least min_delay between requests to host_key."""
         if min_delay <= 0:
-            return
+            return 0.0
 
         with self._lock:
             now = time.monotonic()
@@ -595,7 +604,17 @@ class HostRateLimiter:
 
         sleep_duration = dispatch_at - time.monotonic()
         if sleep_duration > 0:
+            emit_event(
+                on_event,
+                "host_delay",
+                run_start_perf=run_start_perf,
+                host=host_key,
+                delay_s=round(sleep_duration, 6),
+                reason=reason,
+            )
             time.sleep(sleep_duration)
+            return sleep_duration
+        return 0.0
 
 
 _INITIAL_STATE_RE = re.compile(
@@ -923,6 +942,8 @@ def crawl_url(
     stability_check: bool = False,
     stability_delay: float = DEFAULT_STABILITY_DELAY,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    on_event: EventCallback | EventEmitter | None = None,
+    run_start_perf: float | None = None,
 ) -> CrawlResult:
     """Fetch a single URL and extract full page metadata without following links.
 
@@ -939,10 +960,52 @@ def crawl_url(
         raise ValueError(f"Unsupported render_mode {render_mode!r}; expected {RENDER_MODES}")
 
     start = time.perf_counter()
+    worker_name = threading.current_thread().name
+    t_start_rel = (
+        round(max(0.0, start - run_start_perf), 6)
+        if run_start_perf is not None
+        else 0.0
+    )
+    emit_event(
+        on_event,
+        "task_started",
+        run_start_perf=run_start_perf,
+        id=entry.id,
+        url=entry.url,
+        depth=entry.depth,
+        worker=worker_name,
+        t_start=t_start_rel,
+    )
+
+    def _emit_finish(result: CrawlResult) -> CrawlResult:
+        if on_event is not None:
+            t_end_rel = (
+                round(max(0.0, time.perf_counter() - run_start_perf), 6)
+                if run_start_perf is not None
+                else round(result.fetch_duration, 6)
+            )
+            emit_event(
+                on_event,
+                "task_finished",
+                run_start_perf=run_start_perf,
+                id=result.id,
+                url=result.url,
+                depth=result.depth,
+                worker=result.worker or worker_name,
+                t_start=t_start_rel,
+                t_end=t_end_rel,
+                fetch_ms=round(result.fetch_ms, 3),
+                parse_ms=round(result.parse_ms, 3),
+                status=result.status,
+                bytes=result.page_size_bytes,
+                page_type=result.page_type,
+                error=result.error,
+            )
+        return result
 
     is_valid, validation_error = validate_url(entry.url)
     if not is_valid:
-        return _error_result(entry, start=start, error=validation_error)
+        return _emit_finish(_error_result(entry, start=start, error=validation_error))
 
     parsed = urlsplit(entry.url)
     host_key = f"{parsed.scheme.lower()}://{parsed.netloc}"
@@ -959,9 +1022,16 @@ def crawl_url(
                 entry.url, active_session, timeout
             )
             if not allowed:
-                return _error_result(entry, start=start, error="Blocked by robots.txt")
+                return _emit_finish(
+                    _error_result(entry, start=start, error="Blocked by robots.txt")
+                )
 
         effective_delay = max(min_delay, crawl_delay or 0.0)
+        delay_reason = (
+            "crawl_delay"
+            if crawl_delay is not None and crawl_delay > min_delay
+            else "polite"
+        )
         attempts = max_retries + 1
 
         req_headers: dict[str, str] = {"User-Agent": user_agent}
@@ -972,7 +1042,13 @@ def crawl_url(
                 req_headers["If-Modified-Since"] = snapshot_hint.last_modified
 
         for attempt in range(attempts):
-            active_limiter.wait_for_host(host_key, effective_delay)
+            active_limiter.wait_for_host(
+                host_key,
+                effective_delay,
+                on_event=on_event,
+                run_start_perf=run_start_perf,
+                reason=delay_reason,
+            )
 
             fetch_start = time.perf_counter()
             request_deadline = time.monotonic() + timeout
@@ -1010,35 +1086,37 @@ def crawl_url(
 
                         if status_code == 304 and snapshot_hint is not None:
                             fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
-                            return CrawlResult(
-                                id=entry.id,
-                                url=entry.url,
-                                title=snapshot_hint.title,
-                                status=304,
-                                link_count=snapshot_hint.link_count,
-                                fetch_duration=time.perf_counter() - start,
-                                error="",
-                                final_url=snapshot_hint.final_url or entry.url,
-                                content_type=snapshot_hint.content_type,
-                                meta_description=snapshot_hint.meta_description,
-                                canonical_url=snapshot_hint.canonical_url,
-                                html_lang=snapshot_hint.html_lang,
-                                text=snapshot_hint.text,
-                                word_count=snapshot_hint.word_count,
-                                page_size_bytes=snapshot_hint.page_size_bytes,
-                                truncated=False,
-                                content_hash=snapshot_hint.content_hash,
-                                page_type=snapshot_hint.page_type,
-                                fetch_ms=fetch_ms,
-                                parse_ms=0.0,
-                                worker=threading.current_thread().name,
-                                crawled_at=_utc_now_iso(),
-                                depth=entry.depth,
-                                parent_url=entry.parent_url,
-                                etag=resp_etag or snapshot_hint.etag,
-                                last_modified=resp_last_mod or snapshot_hint.last_modified,
-                                change_status="unchanged",
-                                volatile=False,
+                            return _emit_finish(
+                                CrawlResult(
+                                    id=entry.id,
+                                    url=entry.url,
+                                    title=snapshot_hint.title,
+                                    status=304,
+                                    link_count=snapshot_hint.link_count,
+                                    fetch_duration=time.perf_counter() - start,
+                                    error="",
+                                    final_url=snapshot_hint.final_url or entry.url,
+                                    content_type=snapshot_hint.content_type,
+                                    meta_description=snapshot_hint.meta_description,
+                                    canonical_url=snapshot_hint.canonical_url,
+                                    html_lang=snapshot_hint.html_lang,
+                                    text=snapshot_hint.text,
+                                    word_count=snapshot_hint.word_count,
+                                    page_size_bytes=snapshot_hint.page_size_bytes,
+                                    truncated=False,
+                                    content_hash=snapshot_hint.content_hash,
+                                    page_type=snapshot_hint.page_type,
+                                    fetch_ms=fetch_ms,
+                                    parse_ms=0.0,
+                                    worker=worker_name,
+                                    crawled_at=_utc_now_iso(),
+                                    depth=entry.depth,
+                                    parent_url=entry.parent_url,
+                                    etag=resp_etag or snapshot_hint.etag,
+                                    last_modified=resp_last_mod or snapshot_hint.last_modified,
+                                    change_status="unchanged",
+                                    volatile=False,
+                                )
                             )
 
                         if status_code < 400 and (
@@ -1060,30 +1138,36 @@ def crawl_url(
                 if attempt + 1 < attempts:
                     time.sleep(0.1 * (attempt + 1))
                     continue
-                return _error_result(
-                    entry,
-                    start=start,
-                    error=f"Request timed out after {timeout}s",
-                    fetch_ms=fetch_ms,
+                return _emit_finish(
+                    _error_result(
+                        entry,
+                        start=start,
+                        error=f"Request timed out after {timeout}s",
+                        fetch_ms=fetch_ms,
+                    )
                 )
             except requests.ConnectionError as exc:
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
                 if attempt + 1 < attempts:
                     time.sleep(0.1 * (attempt + 1))
                     continue
-                return _error_result(
-                    entry,
-                    start=start,
-                    error=f"Connection error: {exc}",
-                    fetch_ms=fetch_ms,
+                return _emit_finish(
+                    _error_result(
+                        entry,
+                        start=start,
+                        error=f"Connection error: {exc}",
+                        fetch_ms=fetch_ms,
+                    )
                 )
             except requests.RequestException as exc:
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
-                return _error_result(
-                    entry,
-                    start=start,
-                    error=f"Request error: {exc}",
-                    fetch_ms=fetch_ms,
+                return _emit_finish(
+                    _error_result(
+                        entry,
+                        start=start,
+                        error=f"Request error: {exc}",
+                        fetch_ms=fetch_ms,
+                    )
                 )
 
             if should_retry:
@@ -1092,27 +1176,31 @@ def crawl_url(
 
             if status_code >= 400:
                 reason = f" {reason_phrase}" if reason_phrase else ""
-                return _error_result(
-                    entry,
-                    start=start,
-                    status=status_code,
-                    final_url=final_url,
-                    content_type=mime_type,
-                    page_size_bytes=page_size_bytes,
-                    fetch_ms=fetch_ms,
-                    error=f"HTTP error: {status_code}{reason}",
+                return _emit_finish(
+                    _error_result(
+                        entry,
+                        start=start,
+                        status=status_code,
+                        final_url=final_url,
+                        content_type=mime_type,
+                        page_size_bytes=page_size_bytes,
+                        fetch_ms=fetch_ms,
+                        error=f"HTTP error: {status_code}{reason}",
+                    )
                 )
 
             if mime_type and mime_type not in HTML_CONTENT_TYPES:
-                return _error_result(
-                    entry,
-                    start=start,
-                    status=status_code,
-                    final_url=final_url,
-                    content_type=mime_type,
-                    page_size_bytes=page_size_bytes,
-                    fetch_ms=fetch_ms,
-                    error=f"Non-HTML content-type: {mime_type}",
+                return _emit_finish(
+                    _error_result(
+                        entry,
+                        start=start,
+                        status=status_code,
+                        final_url=final_url,
+                        content_type=mime_type,
+                        page_size_bytes=page_size_bytes,
+                        fetch_ms=fetch_ms,
+                        error=f"Non-HTML content-type: {mime_type}",
+                    )
                 )
 
             parse_start = time.perf_counter()
@@ -1189,41 +1277,43 @@ def crawl_url(
                 except (requests.RequestException, _RequestDeadlineError):
                     pass
 
-            return CrawlResult(
-                id=entry.id,
-                url=entry.url,
-                title=extracted.title,
-                status=status_code,
-                link_count=extracted.link_count,
-                fetch_duration=time.perf_counter() - start,
-                error="",
-                final_url=final_url,
-                content_type=mime_type,
-                meta_description=extracted.meta_description,
-                canonical_url=extracted.canonical_url,
-                html_lang=extracted.html_lang,
-                h1=extracted.h1,
-                h2=extracted.h2,
-                h3=extracted.h3,
-                text=extracted.text,
-                word_count=extracted.word_count,
-                links=extracted.links,
-                images=extracted.images,
-                page_size_bytes=page_size_bytes,
-                truncated=truncated,
-                content_hash=extracted.content_hash,
-                page_type=page_type,
-                fetch_ms=fetch_ms,
-                parse_ms=parse_ms,
-                worker=threading.current_thread().name,
-                crawled_at=_utc_now_iso(),
-                depth=entry.depth,
-                parent_url=entry.parent_url,
-                etag=resp_etag,
-                last_modified=resp_last_mod,
-                change_status="",
-                volatile=volatile,
-                raw_html=raw_html,
+            return _emit_finish(
+                CrawlResult(
+                    id=entry.id,
+                    url=entry.url,
+                    title=extracted.title,
+                    status=status_code,
+                    link_count=extracted.link_count,
+                    fetch_duration=time.perf_counter() - start,
+                    error="",
+                    final_url=final_url,
+                    content_type=mime_type,
+                    meta_description=extracted.meta_description,
+                    canonical_url=extracted.canonical_url,
+                    html_lang=extracted.html_lang,
+                    h1=extracted.h1,
+                    h2=extracted.h2,
+                    h3=extracted.h3,
+                    text=extracted.text,
+                    word_count=extracted.word_count,
+                    links=extracted.links,
+                    images=extracted.images,
+                    page_size_bytes=page_size_bytes,
+                    truncated=truncated,
+                    content_hash=extracted.content_hash,
+                    page_type=page_type,
+                    fetch_ms=fetch_ms,
+                    parse_ms=parse_ms,
+                    worker=worker_name,
+                    crawled_at=_utc_now_iso(),
+                    depth=entry.depth,
+                    parent_url=entry.parent_url,
+                    etag=resp_etag,
+                    last_modified=resp_last_mod,
+                    change_status="",
+                    volatile=volatile,
+                    raw_html=raw_html,
+                )
             )
 
         raise RuntimeError("Unreachable retry loop termination")
@@ -1301,6 +1391,7 @@ def run_monitored_crawl(
     html_dir: str | Path | None = None,
     monitor_runs: int = 1,
     monitor_interval: float = 0.0,
+    on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Orchestrate 1..N crawl runs, snapshot diffs, and file outputs on the main thread."""
     if monitor_runs < 1:
@@ -1341,6 +1432,16 @@ def run_monitored_crawl(
                 snapshot_dir=snapshot_dir,
                 changes_csv_path=resolved_changes_csv,
             )
+            if on_event is not None:
+                for res in final_results:
+                    emit_event(
+                        on_event,
+                        "change_detected",
+                        id=res.id,
+                        url=res.url,
+                        change_status=res.change_status,
+                        volatile=res.volatile,
+                    )
             if monitor_runs > 1:
                 print(
                     f"{run_idx:3d} | {counts['total']:5d} | {counts['new']:3d} | "

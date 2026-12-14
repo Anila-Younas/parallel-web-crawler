@@ -49,6 +49,7 @@ from crawler.common import (
     prepare_bfs_state,
     run_monitored_crawl,
 )
+from crawler.events import EventCallback, EventEmitter, emit_event
 from crawler.render import (
     DEFAULT_RENDER_MODE,
     DEFAULT_RENDER_WORKERS,
@@ -79,6 +80,7 @@ def crawl_entries_parallel(
     max_bytes: int = DEFAULT_MAX_BYTES,
     schedule: str = DEFAULT_SCHEDULE,
     size_hints: dict[str, int] | None = None,
+    on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
 
@@ -122,6 +124,24 @@ def crawl_entries_parallel(
                 created_sessions.append(session)
         return session
 
+    run_t0 = (
+        on_event.start_perf
+        if isinstance(on_event, EventEmitter)
+        else time.perf_counter()
+    )
+    emit_event(
+        on_event,
+        "run_started",
+        run_start_perf=run_t0,
+        mode="parallel",
+        workers=max_workers,
+        frontier_mode="level",
+        schedule=schedule,
+        total_seeds=len(entries),
+        max_depth=max_depth,
+        max_pages=max_pages,
+    )
+
     def _worker(entry: UrlEntry) -> CrawlResult:
         session = _get_thread_session()
         return crawl_url(
@@ -141,6 +161,8 @@ def crawl_entries_parallel(
             stability_check=stability_check,
             stability_delay=stability_delay,
             max_bytes=max_bytes,
+            on_event=on_event,
+            run_start_perf=run_t0,
         )
 
     def _worker_chunk(chunk: Sequence[tuple[int, UrlEntry]]) -> list[tuple[int, CrawlResult]]:
@@ -163,6 +185,16 @@ def crawl_entries_parallel(
             for depth in range(max_depth + 1):
                 if not frontier:
                     break
+                emit_event(
+                    on_event,
+                    "frontier_stats",
+                    run_start_perf=run_t0,
+                    depth=depth,
+                    visited=len(visited),
+                    queued=len(frontier),
+                    in_flight=0,
+                    completed=len(all_results),
+                )
                 ordered_level: list[CrawlResult | None] = [None] * len(frontier)
 
                 if schedule == "static-chunks":
@@ -213,6 +245,21 @@ def crawl_entries_parallel(
         for session in created_sessions:
             session.close()
 
+    elapsed = time.perf_counter() - run_t0
+    metrics = compute_worker_metrics(all_results, elapsed, max_workers)
+    emit_event(
+        on_event,
+        "run_finished",
+        run_start_perf=run_t0,
+        total=len(all_results),
+        succeeded=sum(1 for r in all_results if not r.error),
+        failed=sum(1 for r in all_results if r.error),
+        elapsed_s=round(elapsed, 6),
+        workers=max_workers,
+        utilization=metrics["utilization"],
+        imbalance=metrics["imbalance"],
+        per_worker_busy_s=metrics["per_worker_busy_s"],
+    )
     return all_results
 
 
@@ -244,6 +291,7 @@ def crawl_parallel(
     max_bytes: int = DEFAULT_MAX_BYTES,
     schedule: str = DEFAULT_SCHEDULE,
     size_hints: dict[str, int] | None = None,
+    on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
     entries = load_urls(input_path)
@@ -270,6 +318,7 @@ def crawl_parallel(
             max_bytes=max_bytes,
             schedule=schedule,
             size_hints=size_hints,
+            on_event=on_event,
         ),
         output_path,
         snapshot_dir=snapshot_dir,
@@ -279,6 +328,7 @@ def crawl_parallel(
         html_dir=html_dir,
         monitor_runs=monitor_runs,
         monitor_interval=monitor_interval,
+        on_event=on_event,
     )
 
 
