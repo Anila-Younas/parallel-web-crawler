@@ -473,6 +473,65 @@ def build_next_bfs_frontier(
     return next_frontier
 
 
+def admit_links_for_record(
+    record: CrawlResult,
+    *,
+    max_depth: int,
+    next_id: int,
+    admitted_count: int,
+    max_pages: int,
+    visited: set[str],
+    seed_hosts: set[str],
+    host_counts: dict[str, int],
+    same_domain: bool,
+    max_per_host: int,
+) -> tuple[list[UrlEntry], int, int]:
+    """Admit discovered links from a single CrawlResult onto the main-thread frontier."""
+    if record.final_url:
+        norm_final = normalize_url(record.final_url)
+        if norm_final is not None:
+            visited.add(norm_final)
+
+    if record.depth >= max_depth or admitted_count >= max_pages:
+        return [], next_id, admitted_count
+
+    admitted: list[UrlEntry] = []
+    parent = record.final_url or record.url
+    next_depth = record.depth + 1
+    for link in record.links:
+        if admitted_count >= max_pages:
+            break
+        raw_target = link.get("url")
+        if not isinstance(raw_target, str):
+            continue
+        norm = normalize_url(raw_target)
+        if norm is None or is_binary_url(norm):
+            continue
+        if norm in visited:
+            continue
+
+        host = urlsplit(norm).netloc.lower()
+        if same_domain and host not in seed_hosts:
+            continue
+        if host_counts.get(host, 0) >= max_per_host:
+            continue
+
+        visited.add(norm)
+        host_counts[host] = host_counts.get(host, 0) + 1
+        admitted.append(
+            UrlEntry(
+                id=next_id,
+                url=norm,
+                depth=next_depth,
+                parent_url=parent,
+            )
+        )
+        next_id += 1
+        admitted_count += 1
+
+    return admitted, next_id, admitted_count
+
+
 def load_urls(file_path: str | Path) -> list[UrlEntry]:
     """Load unique non-empty URLs from a text file and assign stable IDs.
 
@@ -570,6 +629,20 @@ class RobotsPolicyCache:
         delay = parser.crawl_delay(self.user_agent)
         crawl_delay = float(delay) if delay is not None else None
         return allowed, crawl_delay
+
+    def get_cached_crawl_delay(self, url: str) -> float | None:
+        """Return cached robots.txt crawl-delay for ``url`` without performing network I/O."""
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc}"
+        with self._master_lock:
+            parser = self._parsers.get(origin)
+        if parser is None:
+            return None
+        delay = parser.crawl_delay(self.user_agent)
+        return float(delay) if delay is not None else None
 
 
 class HostRateLimiter:

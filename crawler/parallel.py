@@ -17,7 +17,7 @@ import argparse
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Sequence
 
@@ -40,6 +40,7 @@ from crawler.common import (
     RobotsPolicyCache,
     SnapshotHint,
     UrlEntry,
+    admit_links_for_record,
     build_cli_summary,
     build_next_bfs_frontier,
     compute_worker_metrics,
@@ -50,6 +51,17 @@ from crawler.common import (
     run_monitored_crawl,
 )
 from crawler.events import EventCallback, EventEmitter, emit_event
+from crawler.frontier import (
+    DEFAULT_FRONTIER_MODE,
+    DEFAULT_PER_HOST_CONCURRENCY,
+    DEFAULT_PRIORITY_MODE,
+    FRONTIER_MODES,
+    PRIORITY_MODES,
+    MercatorFrontier,
+    compute_url_priority,
+    host_key_for_url,
+    parse_focus_keywords,
+)
 from crawler.render import (
     DEFAULT_RENDER_MODE,
     DEFAULT_RENDER_WORKERS,
@@ -80,6 +92,10 @@ def crawl_entries_parallel(
     max_bytes: int = DEFAULT_MAX_BYTES,
     schedule: str = DEFAULT_SCHEDULE,
     size_hints: dict[str, int] | None = None,
+    frontier_mode: str = DEFAULT_FRONTIER_MODE,
+    per_host_concurrency: int = DEFAULT_PER_HOST_CONCURRENCY,
+    priority_mode: str = DEFAULT_PRIORITY_MODE,
+    focus_keywords: Sequence[str] | str | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
@@ -103,6 +119,16 @@ def crawl_entries_parallel(
     if schedule not in SCHEDULE_STRATEGIES:
         raise ValueError(
             f"Unsupported schedule {schedule!r}; expected {SCHEDULE_STRATEGIES}"
+        )
+    if frontier_mode not in FRONTIER_MODES:
+        raise ValueError(
+            f"Unsupported frontier_mode {frontier_mode!r}; expected {FRONTIER_MODES}"
+        )
+    if per_host_concurrency < 1:
+        raise ValueError("per_host_concurrency must be >= 1")
+    if priority_mode not in PRIORITY_MODES:
+        raise ValueError(
+            f"Unsupported priority_mode {priority_mode!r}; expected {PRIORITY_MODES}"
         )
     if not entries:
         return []
@@ -135,7 +161,9 @@ def crawl_entries_parallel(
         run_start_perf=run_t0,
         mode="parallel",
         workers=max_workers,
-        frontier_mode="level",
+        frontier_mode=frontier_mode,
+        priority_mode=priority_mode,
+        per_host_concurrency=per_host_concurrency,
         schedule=schedule,
         total_seeds=len(entries),
         max_depth=max_depth,
@@ -180,66 +208,191 @@ def crawl_entries_parallel(
 
     all_results: list[CrawlResult] = []
 
+    parsed_keywords = parse_focus_keywords(focus_keywords)
+
+    def _prioritize_level(items: list[UrlEntry]) -> list[UrlEntry]:
+        if priority_mode != "score":
+            return items
+        return sorted(
+            items,
+            key=lambda e: (
+                -compute_url_priority(
+                    e.url,
+                    depth=e.depth,
+                    seed_hosts=seed_hosts,
+                    focus_keywords=parsed_keywords,
+                )[0],
+                -compute_url_priority(
+                    e.url,
+                    depth=e.depth,
+                    seed_hosts=seed_hosts,
+                    focus_keywords=parsed_keywords,
+                )[1],
+                e.depth,
+                e.id,
+            ),
+        )
+
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for depth in range(max_depth + 1):
-                if not frontier:
-                    break
-                emit_event(
-                    on_event,
-                    "frontier_stats",
-                    run_start_perf=run_t0,
-                    depth=depth,
-                    visited=len(visited),
-                    queued=len(frontier),
-                    in_flight=0,
-                    completed=len(all_results),
-                )
-                ordered_level: list[CrawlResult | None] = [None] * len(frontier)
-
-                if schedule == "static-chunks":
-                    num_chunks = min(max_workers, len(frontier))
-                    indexed = list(enumerate(frontier))
-                    chunks = [indexed[i::num_chunks] for i in range(num_chunks)]
-                    chunk_futures = [executor.submit(_worker_chunk, ch) for ch in chunks]
-                    for future in as_completed(chunk_futures):
-                        for idx, record in future.result():
-                            ordered_level[idx] = record
-                else:
-                    if schedule == "largest-first":
-                        submission_pairs = order_entries_for_largest_first(
-                            frontier,
-                            snapshot_hints=snapshot_hints,
-                            size_hints=size_hints,
-                        )
-                    else:
-                        submission_pairs = list(enumerate(frontier))
-
-                    future_to_index = {
-                        executor.submit(_worker, entry): orig_idx
-                        for orig_idx, entry in submission_pairs
-                    }
-                    for future in as_completed(future_to_index):
-                        record = future.result()
-                        ordered_level[future_to_index[future]] = record
-
-                level_results = [r for r in ordered_level if r is not None]
-                all_results.extend(level_results)
-
-                if depth >= max_depth or len(all_results) >= max_pages:
-                    break
-
-                frontier = build_next_bfs_frontier(
-                    level_results,
-                    next_depth=depth + 1,
-                    next_id_start=len(all_results) + 1,
-                    visited=visited,
+            if frontier_mode == "streaming":
+                mercator = MercatorFrontier(
+                    priority_mode=priority_mode,
+                    per_host_concurrency=per_host_concurrency,
+                    min_delay=min_delay,
                     seed_hosts=seed_hosts,
-                    host_counts=host_counts,
-                    max_pages=max_pages,
-                    same_domain=same_domain,
-                    max_per_host=max_per_host,
+                    focus_keywords=parsed_keywords,
                 )
+                mercator.push_many(frontier)
+                admitted_count = len(frontier)
+                next_id = len(frontier) + 1
+                target_in_flight = max(1, 2 * max_workers)
+                pending_futures: dict[object, tuple[UrlEntry, str]] = {}
+
+                while True:
+                    while len(pending_futures) < target_in_flight:
+                        next_entry = mercator.pop_ready(time.monotonic())
+                        if next_entry is None:
+                            break
+                        fut = executor.submit(_worker, next_entry)
+                        pending_futures[fut] = (
+                            next_entry,
+                            host_key_for_url(next_entry.url),
+                        )
+
+                    if not pending_futures:
+                        if mercator.is_exhausted():
+                            break
+                        wake_at = mercator.next_ready_time()
+                        if wake_at is not None:
+                            wait_s = max(0.0, wake_at - time.monotonic())
+                            if wait_s > 0:
+                                time.sleep(wait_s)
+                        continue
+
+                    next_wake = (
+                        mercator.next_ready_time() if mercator.has_queued() else None
+                    )
+                    timeout_wait = (
+                        max(0.0, next_wake - time.monotonic())
+                        if next_wake is not None
+                        else None
+                    )
+                    done, _ = wait(
+                        pending_futures.keys(),
+                        timeout=timeout_wait,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    for fut in done:
+                        finished_entry, host_key = pending_futures.pop(fut)
+                        record = fut.result()
+                        all_results.append(record)
+
+                        cached_delay = (
+                            robots_cache.get_cached_crawl_delay(finished_entry.url)
+                            if respect_robots
+                            else None
+                        )
+                        obs_delay = (
+                            max(min_delay, cached_delay)
+                            if cached_delay is not None
+                            else None
+                        )
+                        mercator.mark_done(
+                            host_key,
+                            now=time.monotonic(),
+                            observed_delay=obs_delay,
+                        )
+
+                        if max_depth > 0 and record.depth < max_depth:
+                            new_entries, next_id, admitted_count = admit_links_for_record(
+                                record,
+                                max_depth=max_depth,
+                                next_id=next_id,
+                                admitted_count=admitted_count,
+                                max_pages=max_pages,
+                                visited=visited,
+                                seed_hosts=seed_hosts,
+                                host_counts=host_counts,
+                                same_domain=same_domain,
+                                max_per_host=max_per_host,
+                            )
+                            if new_entries:
+                                mercator.push_many(new_entries, now=time.monotonic())
+
+                    emit_event(
+                        on_event,
+                        "frontier_stats",
+                        run_start_perf=run_t0,
+                        depth=max((r.depth for r in all_results), default=0),
+                        visited=len(visited),
+                        queued=mercator.queued_count(),
+                        in_flight=len(pending_futures),
+                        completed=len(all_results),
+                        host_stats=mercator.host_stats(),
+                    )
+
+                all_results.sort(key=lambda r: (r.depth, r.id))
+            else:
+                for depth in range(max_depth + 1):
+                    if not frontier:
+                        break
+                    frontier = _prioritize_level(frontier)
+                    emit_event(
+                        on_event,
+                        "frontier_stats",
+                        run_start_perf=run_t0,
+                        depth=depth,
+                        visited=len(visited),
+                        queued=len(frontier),
+                        in_flight=0,
+                        completed=len(all_results),
+                    )
+                    ordered_level: list[CrawlResult | None] = [None] * len(frontier)
+
+                    if schedule == "static-chunks":
+                        num_chunks = min(max_workers, len(frontier))
+                        indexed = list(enumerate(frontier))
+                        chunks = [indexed[i::num_chunks] for i in range(num_chunks)]
+                        chunk_futures = [executor.submit(_worker_chunk, ch) for ch in chunks]
+                        for future in as_completed(chunk_futures):
+                            for idx, record in future.result():
+                                ordered_level[idx] = record
+                    else:
+                        if schedule == "largest-first":
+                            submission_pairs = order_entries_for_largest_first(
+                                frontier,
+                                snapshot_hints=snapshot_hints,
+                                size_hints=size_hints,
+                            )
+                        else:
+                            submission_pairs = list(enumerate(frontier))
+
+                        future_to_index = {
+                            executor.submit(_worker, entry): orig_idx
+                            for orig_idx, entry in submission_pairs
+                        }
+                        for future in as_completed(future_to_index):
+                            record = future.result()
+                            ordered_level[future_to_index[future]] = record
+
+                    level_results = [r for r in ordered_level if r is not None]
+                    all_results.extend(level_results)
+
+                    if depth >= max_depth or len(all_results) >= max_pages:
+                        break
+
+                    frontier = build_next_bfs_frontier(
+                        level_results,
+                        next_depth=depth + 1,
+                        next_id_start=len(all_results) + 1,
+                        visited=visited,
+                        seed_hosts=seed_hosts,
+                        host_counts=host_counts,
+                        max_pages=max_pages,
+                        same_domain=same_domain,
+                        max_per_host=max_per_host,
+                    )
     finally:
         render_manager.close()
         for session in created_sessions:
@@ -291,6 +444,10 @@ def crawl_parallel(
     max_bytes: int = DEFAULT_MAX_BYTES,
     schedule: str = DEFAULT_SCHEDULE,
     size_hints: dict[str, int] | None = None,
+    frontier_mode: str = DEFAULT_FRONTIER_MODE,
+    per_host_concurrency: int = DEFAULT_PER_HOST_CONCURRENCY,
+    priority_mode: str = DEFAULT_PRIORITY_MODE,
+    focus_keywords: Sequence[str] | str | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
@@ -318,6 +475,10 @@ def crawl_parallel(
             max_bytes=max_bytes,
             schedule=schedule,
             size_hints=size_hints,
+            frontier_mode=frontier_mode,
+            per_host_concurrency=per_host_concurrency,
+            priority_mode=priority_mode,
+            focus_keywords=focus_keywords,
             on_event=on_event,
         ),
         output_path,
@@ -424,6 +585,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Worker scheduling strategy (default: {DEFAULT_SCHEDULE}).",
     )
     parser.add_argument(
+        "--frontier",
+        choices=list(FRONTIER_MODES),
+        default=DEFAULT_FRONTIER_MODE,
+        help=f"Frontier mode: level BFS barrier or Mercator streaming (default: {DEFAULT_FRONTIER_MODE}).",
+    )
+    parser.add_argument(
+        "--per-host-concurrency",
+        type=int,
+        default=DEFAULT_PER_HOST_CONCURRENCY,
+        help=f"Max concurrent requests per host in streaming frontier (default: {DEFAULT_PER_HOST_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--priority",
+        choices=list(PRIORITY_MODES),
+        default=DEFAULT_PRIORITY_MODE,
+        help=f"Frontier priority ordering (default: {DEFAULT_PRIORITY_MODE}).",
+    )
+    parser.add_argument(
+        "--focus-keywords",
+        nargs="*",
+        default=None,
+        help="Optional keywords boosting URL priority when --priority score is active.",
+    )
+    parser.add_argument(
         "-w",
         "--workers",
         type=int,
@@ -485,6 +670,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         monitor_interval=args.monitor_interval,
         max_bytes=args.max_bytes,
         schedule=args.schedule,
+        frontier_mode=args.frontier,
+        per_host_concurrency=args.per_host_concurrency,
+        priority_mode=args.priority,
+        focus_keywords=args.focus_keywords,
     )
     elapsed = time.perf_counter() - start
     metrics = compute_worker_metrics(results, elapsed, args.workers)
