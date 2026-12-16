@@ -367,3 +367,16 @@ py -3.14 -m analytics.bench                                             # A3 mat
 the serial result: identical clusters and postings, PageRank ranks within 1e-9.
 Variants: `static`, `cyclic`, `dynamic` partitioning for MinHash and TF-IDF; `rows` vs
 `nnz` row blocks for PageRank. Each raw row records imbalance = max(busy)/mean(busy) − 1.
+
+## Intra-page Divide and Conquer (Phase 4)
+
+```powershell
+py -3.14 -m crawler.parallel urls.txt -w 8 --parse-mode process --split-min-bytes 65536 [--split-max-chunks 4]
+py -3.14 -m experiments.intrapage_crossover            # crossover by page size -> results\intrapage\
+```
+
+Pages of at least `--split-min-bytes` are cut (only between children of plain block containers such as
+div/main/section/ul) into up to `--split-max-chunks` fragments (default `--parse-workers`). The fragments
+are parsed in the parse pool and merged in document order (`crawler/intrapage.py`). The output is the
+same as a whole-page parse; this is tested in `tests/test_intrapage.py` and checked on every run of the
+crossover experiment. The option needs `--parse-mode thread` or `process`.

@@ -40,3 +40,9 @@ One serial run each (scratch script calling the library functions, seed 440):
 | large | 50,000 docs / 2M nodes (16.0M edges) | 11.02 s | 9.06 s | 10.21 s |
 
 Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics/).
+
+## 2026-12-17 — Phase 4 intra-page crossover
+- Command: `py -3.14 -m experiments.intrapage_crossover` (sizes 2 KB–4 MB, k ∈ {2,4,8}, 5 reps, warm spawn process pool of 8).
+- Output: results/intrapage/raw.csv, summary.csv, intrapage_crossover.png. 220 runs, 0 equality failures.
+- Measured: split slower than whole at 2 and 4 KB (speedup 0.81–0.91); faster from 8 KB (1.14–1.23); k=4 ≈ 1.7–1.8× and k=8 up to 2.07× for 64 KB–2 MB.
+- Note: the 4 MB whole-page mean was 6.93 s in a first run and 4.65 s in this run (same code); variance between runs on this laptop is large.

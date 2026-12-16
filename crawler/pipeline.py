@@ -59,6 +59,8 @@ from crawler.common import (
     extract_full_page_data,
 )
 from crawler.events import EventCallback, EventEmitter, emit_event
+from crawler.common import assemble_page_data
+from crawler.intrapage import FragmentJob, FragmentOutput, decode_html, merge_parts, parse_fragment, split_html
 
 PARSE_MODES: tuple[str, ...] = ("inline", "thread", "process")
 DEFAULT_PARSE_MODE = "inline"
@@ -130,7 +132,11 @@ class ParsePipeline:
         needs_followup: Callable[[ExtractedPageData], bool],
         on_event: EventCallback | EventEmitter | None = None,
         run_start_perf: float | None = None,
+        split_min_bytes: int = 0,
+        split_max_chunks: int | None = None,
     ) -> None:
+        if split_min_bytes < 0:
+            raise ValueError("split_min_bytes must be >= 0 (0 disables intra-page splitting)")
         if parse_mode not in ("thread", "process"):
             raise ValueError(f"ParsePipeline needs parse_mode thread|process, got {parse_mode!r}")
         if parse_workers < 1:
@@ -156,6 +162,11 @@ class ParsePipeline:
         self._parsed = 0
         self._fallback_parsed = 0
         self.pool_startup_ms = 0.0
+        self.split_min_bytes = split_min_bytes
+        self.split_max_chunks = split_max_chunks or parse_workers
+        self._split_pages = 0
+        self._split_chunks = 0
+        self._split_scan_ms = 0.0
 
         self._fetch_pool = ThreadPoolExecutor(max_workers=fetch_workers, thread_name_prefix="fetch")
         t0 = time.perf_counter()
@@ -224,6 +235,9 @@ class ParsePipeline:
                 "fallback_parsed": self._fallback_parsed,
                 "pool_broken": self._broken,
                 "pool_startup_ms": round(self.pool_startup_ms, 3),
+                "split_pages": self._split_pages,
+                "split_chunks": self._split_chunks,
+                "split_scan_ms": round(self._split_scan_ms, 3),
             }
 
     def close(self, *, cancel: bool = False) -> None:
@@ -275,6 +289,9 @@ class ParsePipeline:
                 self._slots.release()
                 self._parse_inline(item, queue_wait_ms)
                 continue
+            if self.split_min_bytes and len(item.fetched.raw_bytes) >= self.split_min_bytes:
+                if self._submit_split(item, queue_wait_ms):
+                    continue
             job = ParseJob(raw_bytes=item.fetched.raw_bytes, base_url=item.fetched.final_url)
             t_submit = time.perf_counter()
             try:
@@ -319,7 +336,79 @@ class ParsePipeline:
             if not item.outer.done():
                 item.outer.set_exception(exc)
 
-    def _parse_inline(self, item: _Item, queue_wait_ms: float) -> None:
+    # -- intra-page divide and conquer (crawler/intrapage.py) -------------------
+
+    def _submit_split(self, item: _Item, queue_wait_ms: float) -> bool:
+        """Divide a large page into fragments, one parse task each, holding the
+        page's single slot until every fragment is back. False = not split."""
+        t0 = time.perf_counter()
+        html = decode_html(item.fetched.raw_bytes)
+        chunks = split_html(html, self.split_max_chunks) if html is not None else None
+        with self._stats_lock:
+            self._split_scan_ms += (time.perf_counter() - t0) * 1000.0
+        if not chunks:
+            return False
+        t_submit = time.perf_counter()
+        futures: list[Future] = []
+        try:
+            for chunk in chunks:
+                futures.append(self._parse_pool.submit(parse_fragment, FragmentJob(chunk, item.fetched.final_url)))
+        except (BrokenProcessPool, RuntimeError) as exc:
+            for fut in futures:
+                fut.cancel()
+            self._slots.release()
+            self._mark_broken(exc)
+            self._parse_inline(item, queue_wait_ms)
+            return True
+        with self._stats_lock:
+            self._in_flight += 1
+            self._split_pages += 1
+            self._split_chunks += len(futures)
+        remaining = [len(futures)]
+        lock = threading.Lock()
+
+        def _one_done(_: Future) -> None:
+            with lock:
+                remaining[0] -= 1
+                if remaining[0]:
+                    return
+            self._on_split_parsed(futures, item, queue_wait_ms, t_submit)
+
+        for fut in futures:
+            fut.add_done_callback(_one_done)
+        return True
+
+    def _on_split_parsed(self, futures: list[Future], item: _Item, queue_wait_ms: float, t_submit: float) -> None:
+        try:
+            with self._stats_lock:
+                self._in_flight -= 1
+            self._slots.release()
+            try:
+                outs: list[FragmentOutput] = [f.result() for f in futures]
+            except BrokenProcessPool as exc:
+                self._mark_broken(exc)
+                self._fetch_pool.submit(self._parse_inline, item, queue_wait_ms)
+                return
+            except BaseException as exc:
+                item.outer.set_exception(exc)
+                return
+            merged = merge_parts([o.parts for o in outs])
+            if merged is None:  # too little text to trust the merge: parse whole
+                self._fetch_pool.submit(self._parse_inline, item, queue_wait_ms, False)
+                return
+            elapsed_ms = (time.perf_counter() - t_submit) * 1000.0
+            parse_ms = sum(o.parse_ms for o in outs)  # CPU time over all fragments
+            ipc_ms = max(0.0, elapsed_ms - max(o.parse_ms for o in outs))
+            with self._stats_lock:
+                self._parsed += 1
+            self._complete(
+                item, assemble_page_data(merged), parse_ms, queue_wait_ms, ipc_ms, f"split{len(outs)}/{outs[0].worker}"
+            )
+        except BaseException as exc:  # pragma: no cover - never let a callback die silently
+            if not item.outer.done():
+                item.outer.set_exception(exc)
+
+    def _parse_inline(self, item: _Item, queue_wait_ms: float, count_fallback: bool = True) -> None:
         try:
             t0 = time.perf_counter()
             extracted = extract_full_page_data(item.fetched.raw_bytes, base_url=item.fetched.final_url)
@@ -328,7 +417,10 @@ class ParsePipeline:
             item.outer.set_exception(exc)
             return
         with self._stats_lock:
-            self._fallback_parsed += 1
+            if count_fallback:
+                self._fallback_parsed += 1
+            else:
+                self._parsed += 1
         self._complete(item, extracted, parse_ms, queue_wait_ms, 0.0, f"fallback/{threading.current_thread().name}")
 
     def _complete(

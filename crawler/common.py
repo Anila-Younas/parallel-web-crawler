@@ -823,29 +823,82 @@ def detect_dynamic_suspected(soup: BeautifulSoup, visible_text: str) -> bool:
     return has_scripts or has_empty_app_root or noscript_js or body_js
 
 
+@dataclass(frozen=True, slots=True)
+class PageParts:
+    """Un-assembled extraction of one document or one fragment of it.
+
+    ``extract_full_page_data`` = ``assemble_page_data(extract_page_parts(...))``.
+    Intra-page divide-and-conquer (crawler.intrapage) extracts parts per
+    fragment in parallel and merges them in document order before assembling.
+    """
+
+    title: str | None
+    meta_description: str | None
+    canonical_url: str | None
+    html_lang: str
+    h1: tuple[str, ...]
+    h2: tuple[str, ...]
+    h3: tuple[str, ...]
+    link_count: int
+    links: tuple[dict[str, Any], ...]
+    images: tuple[dict[str, str], ...]
+    embedded_text: str
+    raw_visible_text: str
+    dynamic_suspected: bool
+
+
 def extract_full_page_data(
     html: str | bytes,
     *,
     base_url: str = "",
 ) -> ExtractedPageData:
     """Extract metadata, headings, normalized text, links, images, and page type."""
+    return assemble_page_data(extract_page_parts(html, base_url=base_url))
+
+
+def assemble_page_data(parts: PageParts) -> ExtractedPageData:
+    visible_text = parts.raw_visible_text
+    if parts.embedded_text:
+        visible_text = _normalize_whitespace(f"{parts.raw_visible_text} {parts.embedded_text}")
+    return ExtractedPageData(
+        title=parts.title or "",
+        meta_description=parts.meta_description or "",
+        canonical_url=parts.canonical_url or "",
+        html_lang=parts.html_lang,
+        h1=parts.h1,
+        h2=parts.h2,
+        h3=parts.h3,
+        text=visible_text,
+        word_count=len(visible_text.split()) if visible_text else 0,
+        link_count=parts.link_count,
+        links=parts.links,
+        images=parts.images,
+        content_hash=compute_normalized_hash(visible_text),
+        page_type="dynamic_suspected" if parts.dynamic_suspected else "static",
+        has_embedded_state=bool(parts.embedded_text),
+    )
+
+
+def extract_page_parts(html: str | bytes, *, base_url: str = "") -> PageParts:
+    """Parse one document (or fragment); ``None`` marks fields not present."""
     soup = BeautifulSoup(html, BS4_PARSER)
 
-    title = ""
+    title: str | None = None
     if soup.title is not None:
         title = _normalize_whitespace(soup.title.get_text(" ", strip=True))
 
-    meta_description = ""
+    meta_description: str | None = None
     meta_tag = soup.find(
         "meta",
         attrs={"name": lambda val: isinstance(val, str) and val.strip().lower() == "description"},
     )
     if meta_tag is not None:
+        meta_description = ""  # tag present: later fragments must not override it
         content_attr = meta_tag.get("content")
         if isinstance(content_attr, str):
             meta_description = _normalize_whitespace(content_attr)
 
-    canonical_url = ""
+    canonical_url: str | None = None
     canon_tag = soup.find(
         "link",
         attrs={
@@ -857,6 +910,7 @@ def extract_full_page_data(
         },
     )
     if canon_tag is not None:
+        canonical_url = ""
         href_attr = canon_tag.get("href")
         if isinstance(href_attr, str) and href_attr.strip():
             canonical_url = (
@@ -919,7 +973,6 @@ def extract_full_page_data(
             extracted_images.append({"src": src, "alt": alt})
 
     embedded_text = extract_embedded_state_text(soup)
-    has_embedded_state = bool(embedded_text)
 
     # Check raw DOM indicators before removing script/noscript tags.
     soup_copy_for_text = BeautifulSoup(str(soup), BS4_PARSER)
@@ -927,17 +980,7 @@ def extract_full_page_data(
         hidden.decompose()
     raw_visible_text = _normalize_whitespace(soup_copy_for_text.get_text(" ", strip=True))
 
-    dynamic_suspected = detect_dynamic_suspected(soup, raw_visible_text)
-    page_type = "dynamic_suspected" if dynamic_suspected else "static"
-
-    visible_text = raw_visible_text
-    if embedded_text:
-        visible_text = _normalize_whitespace(f"{raw_visible_text} {embedded_text}")
-
-    word_count = len(visible_text.split()) if visible_text else 0
-    content_hash = compute_normalized_hash(visible_text)
-
-    return ExtractedPageData(
+    return PageParts(
         title=title,
         meta_description=meta_description,
         canonical_url=canonical_url,
@@ -945,14 +988,12 @@ def extract_full_page_data(
         h1=h1,
         h2=h2,
         h3=h3,
-        text=visible_text,
-        word_count=word_count,
         link_count=link_count,
         links=tuple(extracted_links),
         images=tuple(extracted_images),
-        content_hash=content_hash,
-        page_type=page_type,
-        has_embedded_state=has_embedded_state,
+        embedded_text=embedded_text,
+        raw_visible_text=raw_visible_text,
+        dynamic_suspected=detect_dynamic_suspected(soup, raw_visible_text),
     )
 
 

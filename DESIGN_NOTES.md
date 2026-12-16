@@ -34,3 +34,8 @@ Instead of only fetching titles and link counts, every page is streamed and pars
 - TF-IDF: map → coordinator shuffle by crc32(term) % R → R reducers → coordinator sums per-doc squared-weight partials (reduction, fixed order).
 - PageRank: two barriers per iteration (A: contrib/dangling published, B: blocks + partial L1 written); coordinator sums partials and decides stop. Every party calls each barrier the same number of times → no deadlock; a failing worker aborts the barrier → RuntimeError in the coordinator.
 - Equality: bincount sums each row in the same edge order as the serial code, so ranks are identical; TF-IDF norms differ only by summation order (checked at 1e-12 relative).
+
+## Phase 4 intra-page divide and conquer: synchronization notes
+- The dispatcher thread decodes and scans the page (one linear regex pass). It then submits k fragment tasks while holding the page's single parse slot.
+- A per-page countdown (lock + counter) runs in the future callbacks. The last fragment to finish merges the parts and releases the slot. Merging happens in the coordinator-side callback; workers only return immutable PageParts.
+- If the merged visible text is shorter than 200 characters, the page is re-parsed whole on a fetch thread (the dynamic-page heuristic needs the full DOM). A BrokenProcessPool triggers the same fallback as whole-page parsing.

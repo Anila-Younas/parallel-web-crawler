@@ -123,6 +123,8 @@ def crawl_entries_parallel(
     parse_mode: str = DEFAULT_PARSE_MODE,
     parse_workers: int | None = None,
     parse_queue_size: int = DEFAULT_PARSE_QUEUE_SIZE,
+    split_min_bytes: int = 0,
+    split_max_chunks: int | None = None,
     run_stats: dict[str, Any] | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
@@ -178,6 +180,12 @@ def crawl_entries_parallel(
             warnings.warn(oversub, WorkerOversubscriptionWarning, stacklevel=2)
     if parse_queue_size < 1:
         raise ValueError("parse_queue_size must be >= 1")
+    if split_min_bytes < 0:
+        raise ValueError("split_min_bytes must be >= 0")
+    if split_min_bytes and parse_mode == "inline":
+        raise ValueError("--split-min-bytes needs --parse-mode thread or process (fragments run in the parse pool)")
+    if split_max_chunks is not None and split_max_chunks < 2:
+        raise ValueError("split_max_chunks must be >= 2")
     if not entries:
         return []
 
@@ -345,6 +353,8 @@ def crawl_entries_parallel(
                 needs_followup=lambda ex: should_render_page(ex, render_mode),
                 on_event=on_event,
                 run_start_perf=run_t0,
+                split_min_bytes=split_min_bytes,
+                split_max_chunks=split_max_chunks,
             )
             stage_cm = pipeline
         with stage_cm as executor:
@@ -532,6 +542,8 @@ def crawl_entries_parallel(
         "pool_startup_ms": round(pipeline.pool_startup_ms, 3) if pipeline else 0.0,
         "fallback_parsed": pipeline.stats()["fallback_parsed"] if pipeline else 0,
         "pool_broken": pipeline.stats()["pool_broken"] if pipeline else None,
+        "split_pages": pipeline.stats()["split_pages"] if pipeline else 0,
+        "split_chunks": pipeline.stats()["split_chunks"] if pipeline else 0,
         "sum_queue_wait_ms": round(sum(r.queue_wait_ms for r in all_results), 3),
         "sum_ipc_ms": round(sum(r.ipc_ms for r in all_results), 3),
         "sum_fetch_ms": round(sum(r.fetch_ms for r in all_results), 3),
@@ -595,6 +607,8 @@ def crawl_parallel(
     parse_mode: str = DEFAULT_PARSE_MODE,
     parse_workers: int | None = None,
     parse_queue_size: int = DEFAULT_PARSE_QUEUE_SIZE,
+    split_min_bytes: int = 0,
+    split_max_chunks: int | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
@@ -633,6 +647,8 @@ def crawl_parallel(
             parse_mode=parse_mode,
             parse_workers=parse_workers,
             parse_queue_size=parse_queue_size,
+            split_min_bytes=split_min_bytes,
+            split_max_chunks=split_max_chunks,
             on_event=on_event,
         ),
         output_path,
@@ -794,6 +810,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Bounded fetched-page queue between fetch and parse stages (default: {DEFAULT_PARSE_QUEUE_SIZE}).",
     )
     parser.add_argument(
+        "--split-min-bytes",
+        type=int,
+        default=0,
+        help="Split pages of at least this many bytes into fragments parsed in parallel "
+        "(intra-page divide and conquer; needs --parse-mode thread|process; 0 = off, default).",
+    )
+    parser.add_argument(
+        "--split-max-chunks",
+        type=int,
+        default=None,
+        help="Maximum fragments per split page (default: --parse-workers).",
+    )
+    parser.add_argument(
         "--worker-limit",
         type=int,
         default=DEFAULT_WORKER_LIMIT,
@@ -860,6 +889,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except ValueError as exc:
         parser.error(str(exc))
+    if args.split_min_bytes < 0:
+        parser.error("--split-min-bytes must be >= 0")
+    if args.split_min_bytes and args.parse_mode == "inline":
+        parser.error("--split-min-bytes needs --parse-mode thread or process")
+    if args.split_max_chunks is not None and args.split_max_chunks < 2:
+        parser.error("--split-max-chunks must be >= 2")
     if oversubscription is not None:
         print(f"WARNING: {oversubscription}", file=sys.stderr)
     start = time.perf_counter()
@@ -911,6 +946,8 @@ def _run_cli_crawl(args: argparse.Namespace) -> list[CrawlResult]:
         parse_mode=args.parse_mode,
         parse_workers=args.parse_workers,
         parse_queue_size=args.parse_queue_size,
+        split_min_bytes=args.split_min_bytes,
+        split_max_chunks=args.split_max_chunks,
     )
 
 
