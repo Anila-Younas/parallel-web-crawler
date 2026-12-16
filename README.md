@@ -172,6 +172,61 @@ python benchmark.py --scenario uneven
 
 ---
 
+## Assignment 3 Benchmark Harness (`experiments/`, `verify.py`)
+
+Everything below runs offline against a **seeded synthetic multi-host site** served by a
+separate local process (so server threads never share the crawler's GIL).
+
+| File | Purpose |
+|---|---|
+| `experiments/synthetic_site.py` | Deterministic site generator + keep-alive HTTP/1.1 server (page-size mix, link graph, latency, bandwidth cap, dynamic `__NEXT_DATA__` pages, exact/near duplicates, slow / 500 / hang pages, dead links) |
+| `experiments/run_matrix.py` | Serial + parallel runs for every size × p × rep; writes `raw_runs.csv`, `summary.csv`, `system_info.json`, `run_meta.json` |
+| `experiments/plots.py` | Time, speedup (ideal + Amdahl fit), efficiency, Karp–Flatt PNGs from `summary.csv` |
+| `experiments/compare.py` | Field-by-field output comparison used by the matrix and `verify.py` |
+| `verify.py` | Serial vs parallel output verification: boundary cases + small/large sites |
+| `scripts/*.ps1`, `Makefile` | Windows / Linux entry points |
+
+**Input sizes** (presets; serial times measured on the reference machine are logged in
+`docs/EXPERIMENT_LOG.md`): `small` = 40 pages, `medium` = 220 pages, `large` = 640 pages,
+8 hosts, size mix 80 % ~5 KB / 15 % ~200 KB / 5 % ~2–3 MB, 40 ± 10 ms latency, 20 MB/s
+per connection, seed 440. `tiny` (40 small pages, 5 ms latency) is for tests only.
+
+**Timed region** (identical for every variant): `perf_counter()` around the crawl call only —
+frontier/BFS bookkeeping, every fetch, every parse, and the coordinator's result collection
+and ordering. Server start-up, warm-up, `gc.collect()`, verification and all file I/O are
+outside it. Speedup uses `T_seq` = mean of the **true sequential** crawler (`seq`);
+`threads` at p = 1 is reported separately to expose pool overhead.
+
+**Metrics** (`summary.csv`): mean, sample std, min/max, CV, `S(p)=T_seq/T(p)`,
+`E(p)=S/p`, Karp–Flatt `e(p)=(1/S−1/p)/(1−1/p)`, least-squares Amdahl serial fraction `f`
+(fit of `T(p)/T_seq = f + (1−f)/p`), and the Amdahl-predicted speedup next to the measured one.
+Every timed run is verified against an untimed serial reference (`verified` column).
+
+```powershell
+# Windows (PowerShell). Use -Python "py -3.14t" for the free-threaded build.
+powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
+powershell -ExecutionPolicy Bypass -File scripts\verify.ps1            # add -Quick for a 1-minute check
+powershell -ExecutionPolicy Bypass -File scripts\run_experiments.ps1   # full matrix + env evidence + plots
+powershell -ExecutionPolicy Bypass -File scripts\run_experiments.ps1 -Resume   # continue an interrupted run
+
+# Direct commands
+py -3.14 -m experiments.run_matrix --sizes small medium large --workers 1 2 4 8 10 12 --reps 5 --out results
+py -3.14 -m experiments.run_matrix --summarize-only --out results
+py -3.14 -m experiments.plots --summary results/summary.csv --out results/plots
+py -3.14 -m experiments.synthetic_site describe --preset large
+py -3.14 verify.py --sizes small large --report results/verify_report.json
+```
+
+`run_matrix` refuses to overwrite an existing `raw_runs.csv`; pass `--resume` to continue it
+or `--overwrite` to move it to `*.bak` first.
+
+**Equivalence guarantees checked by `verify.py`:** level-BFS output is *exactly* equal to the
+serial output (ids, depths, parents, content) for any p and schedule. The streaming
+(Mercator) frontier is only *set*-equal (same URLs, same per-URL content), and only when
+neither `--max-pages` nor `--depth` truncates the crawl; `verify.py` includes the two
+counterexamples (different URL set when max-pages binds; different depth/parent for the same
+URL) as explicit checks.
+
 ## Architecture & Static vs. Dynamic Pages
 
 - **Worker Isolation & Single-Writer Guarantee:** Workers never write to `results.csv`, `pages.jsonl`, `changes.csv`, `snapshots/`, or shared lists. Each worker owns a thread-local `requests.Session` (and, when rendering, a thread-local Playwright browser) and returns a single immutable `CrawlResult`. Only the **main thread** owns `visited`, builds each BFS level deterministically, manages snapshots, and writes all output files once at the end.
