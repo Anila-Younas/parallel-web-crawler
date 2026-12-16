@@ -50,6 +50,11 @@ from crawler.common import (
     prepare_bfs_state,
     run_monitored_crawl,
 )
+from crawler.autothrottle import (
+    DEFAULT_MAX_DELAY,
+    DEFAULT_TARGET_CONCURRENCY,
+    AutoThrottleController,
+)
 from crawler.events import EventCallback, EventEmitter, emit_event
 from crawler.frontier import (
     DEFAULT_FRONTIER_MODE,
@@ -96,6 +101,9 @@ def crawl_entries_parallel(
     per_host_concurrency: int = DEFAULT_PER_HOST_CONCURRENCY,
     priority_mode: str = DEFAULT_PRIORITY_MODE,
     focus_keywords: Sequence[str] | str | None = None,
+    autothrottle: bool = False,
+    target_concurrency: float = DEFAULT_TARGET_CONCURRENCY,
+    max_delay: float = DEFAULT_MAX_DELAY,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
@@ -135,6 +143,12 @@ def crawl_entries_parallel(
 
     robots_cache = RobotsPolicyCache(user_agent=user_agent)
     rate_limiter = HostRateLimiter()
+    throttle_ctrl = AutoThrottleController(
+        enabled=autothrottle,
+        min_delay=min_delay,
+        max_delay=max_delay,
+        target_concurrency=target_concurrency,
+    )
     render_manager = RenderManager(render_workers=render_workers)
 
     thread_local = threading.local()
@@ -164,6 +178,7 @@ def crawl_entries_parallel(
         frontier_mode=frontier_mode,
         priority_mode=priority_mode,
         per_host_concurrency=per_host_concurrency,
+        autothrottle=autothrottle,
         schedule=schedule,
         total_seeds=len(entries),
         max_depth=max_depth,
@@ -189,6 +204,7 @@ def crawl_entries_parallel(
             stability_check=stability_check,
             stability_delay=stability_delay,
             max_bytes=max_bytes,
+            autothrottle=throttle_ctrl,
             on_event=on_event,
             run_start_perf=run_t0,
         )
@@ -293,11 +309,12 @@ def crawl_entries_parallel(
                             if respect_robots
                             else None
                         )
-                        obs_delay = (
-                            max(min_delay, cached_delay)
-                            if cached_delay is not None
-                            else None
+                        obs_delay, _, blocked_until = throttle_ctrl.current_delay(
+                            finished_entry.url,
+                            crawl_delay=cached_delay,
                         )
+                        if blocked_until > 0.0:
+                            mercator.set_host_next_allowed(host_key, blocked_until)
                         mercator.mark_done(
                             host_key,
                             now=time.monotonic(),
@@ -448,6 +465,9 @@ def crawl_parallel(
     per_host_concurrency: int = DEFAULT_PER_HOST_CONCURRENCY,
     priority_mode: str = DEFAULT_PRIORITY_MODE,
     focus_keywords: Sequence[str] | str | None = None,
+    autothrottle: bool = False,
+    target_concurrency: float = DEFAULT_TARGET_CONCURRENCY,
+    max_delay: float = DEFAULT_MAX_DELAY,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
@@ -479,6 +499,9 @@ def crawl_parallel(
             per_host_concurrency=per_host_concurrency,
             priority_mode=priority_mode,
             focus_keywords=focus_keywords,
+            autothrottle=autothrottle,
+            target_concurrency=target_concurrency,
+            max_delay=max_delay,
             on_event=on_event,
         ),
         output_path,
@@ -625,9 +648,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-d",
         "--delay",
+        "--min-delay",
+        dest="delay",
         type=float,
         default=DEFAULT_DELAY,
         help=f"Minimum polite delay per host in seconds (default: {DEFAULT_DELAY}).",
+    )
+    parser.add_argument(
+        "--autothrottle",
+        action="store_true",
+        help="Adapt per-host delays dynamically from latency, errors, and Retry-After.",
+    )
+    parser.add_argument(
+        "--target-concurrency",
+        type=float,
+        default=DEFAULT_TARGET_CONCURRENCY,
+        help=f"Target concurrency divisor for AutoThrottle latency scaling (default: {DEFAULT_TARGET_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--max-delay",
+        type=float,
+        default=DEFAULT_MAX_DELAY,
+        help=f"Maximum per-host AutoThrottle delay ceiling in seconds (default: {DEFAULT_MAX_DELAY}).",
     )
     parser.add_argument(
         "-r",
@@ -674,6 +716,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         per_host_concurrency=args.per_host_concurrency,
         priority_mode=args.priority,
         focus_keywords=args.focus_keywords,
+        autothrottle=args.autothrottle,
+        target_concurrency=args.target_concurrency,
+        max_delay=args.max_delay,
     )
     elapsed = time.perf_counter() - start
     metrics = compute_worker_metrics(results, elapsed, args.workers)

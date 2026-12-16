@@ -29,6 +29,7 @@ from urllib.robotparser import RobotFileParser
 import requests
 from bs4 import BeautifulSoup
 
+from crawler.autothrottle import AutoThrottleController, parse_retry_after
 from crawler.events import EventCallback, EventEmitter, emit_event
 from crawler.render import (
     DEFAULT_RENDER_MODE,
@@ -664,15 +665,16 @@ class HostRateLimiter:
         on_event: EventCallback | EventEmitter | None = None,
         run_start_perf: float | None = None,
         reason: str = "polite",
+        min_not_before: float = 0.0,
     ) -> float:
         """Sleep if needed to maintain at least min_delay between requests to host_key."""
-        if min_delay <= 0:
+        if min_delay <= 0 and min_not_before <= 0.0:
             return 0.0
 
         with self._lock:
             now = time.monotonic()
             scheduled = self._next_allowed.get(host_key, now)
-            dispatch_at = max(now, scheduled)
+            dispatch_at = max(now, scheduled, min_not_before)
             self._next_allowed[host_key] = dispatch_at + min_delay
 
         sleep_duration = dispatch_at - time.monotonic()
@@ -1015,6 +1017,7 @@ def crawl_url(
     stability_check: bool = False,
     stability_delay: float = DEFAULT_STABILITY_DELAY,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    autothrottle: AutoThrottleController | None = None,
     on_event: EventCallback | EventEmitter | None = None,
     run_start_perf: float | None = None,
 ) -> CrawlResult:
@@ -1115,13 +1118,26 @@ def crawl_url(
                 req_headers["If-Modified-Since"] = snapshot_hint.last_modified
 
         for attempt in range(attempts):
-            active_limiter.wait_for_host(
-                host_key,
-                effective_delay,
-                on_event=on_event,
-                run_start_perf=run_start_perf,
-                reason=delay_reason,
-            )
+            if autothrottle is not None:
+                wait_delay, wait_reason, blocked_until = autothrottle.current_delay(
+                    host_key, crawl_delay=crawl_delay
+                )
+                active_limiter.wait_for_host(
+                    host_key,
+                    wait_delay,
+                    on_event=on_event,
+                    run_start_perf=run_start_perf,
+                    reason=wait_reason,
+                    min_not_before=blocked_until,
+                )
+            else:
+                active_limiter.wait_for_host(
+                    host_key,
+                    effective_delay,
+                    on_event=on_event,
+                    run_start_perf=run_start_perf,
+                    reason=delay_reason,
+                )
 
             fetch_start = time.perf_counter()
             request_deadline = time.monotonic() + timeout
@@ -1136,6 +1152,7 @@ def crawl_url(
             encoding = "utf-8"
             reason_phrase = ""
             should_retry = False
+            retry_after_s: float | None = None
 
             try:
                 with active_session.get(
@@ -1146,6 +1163,7 @@ def crawl_url(
                     stream=True,
                 ) as response:
                     status_code = response.status_code
+                    retry_after_s = parse_retry_after(response.headers.get("Retry-After"))
                     if status_code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
                         should_retry = True
                     else:
@@ -1159,6 +1177,16 @@ def crawl_url(
 
                         if status_code == 304 and snapshot_hint is not None:
                             fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
+                            if autothrottle is not None:
+                                autothrottle.record_outcome(
+                                    host_key,
+                                    latency_s=fetch_ms / 1000.0,
+                                    status_code=304,
+                                    retry_after_s=retry_after_s,
+                                    crawl_delay=crawl_delay,
+                                    on_event=on_event,
+                                    run_start_perf=run_start_perf,
+                                )
                             return _emit_finish(
                                 CrawlResult(
                                     id=entry.id,
@@ -1206,10 +1234,31 @@ def crawl_url(
                                 page_size_bytes = int(raw_cl.strip())
 
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
+                if autothrottle is not None:
+                    autothrottle.record_outcome(
+                        host_key,
+                        latency_s=fetch_ms / 1000.0,
+                        status_code=status_code,
+                        retry_after_s=retry_after_s,
+                        crawl_delay=crawl_delay,
+                        on_event=on_event,
+                        run_start_perf=run_start_perf,
+                    )
             except (requests.Timeout, _RequestDeadlineError):
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
+                if autothrottle is not None:
+                    autothrottle.record_outcome(
+                        host_key,
+                        latency_s=fetch_ms / 1000.0,
+                        status_code=0,
+                        timed_out=True,
+                        crawl_delay=crawl_delay,
+                        on_event=on_event,
+                        run_start_perf=run_start_perf,
+                    )
                 if attempt + 1 < attempts:
-                    time.sleep(0.1 * (attempt + 1))
+                    if autothrottle is None:
+                        time.sleep(0.1 * (attempt + 1))
                     continue
                 return _emit_finish(
                     _error_result(
@@ -1221,6 +1270,15 @@ def crawl_url(
                 )
             except requests.ConnectionError as exc:
                 fetch_ms = (time.perf_counter() - fetch_start) * 1000.0
+                if autothrottle is not None:
+                    autothrottle.record_outcome(
+                        host_key,
+                        latency_s=fetch_ms / 1000.0,
+                        status_code=0,
+                        crawl_delay=crawl_delay,
+                        on_event=on_event,
+                        run_start_perf=run_start_perf,
+                    )
                 if attempt + 1 < attempts:
                     time.sleep(0.1 * (attempt + 1))
                     continue
@@ -1244,7 +1302,9 @@ def crawl_url(
                 )
 
             if should_retry:
-                time.sleep(0.1 * (attempt + 1))
+                if autothrottle is None:
+                    wait_retry = max(0.1 * (attempt + 1), retry_after_s or 0.0)
+                    time.sleep(wait_retry)
                 continue
 
             if status_code >= 400:
