@@ -1,0 +1,9 @@
+﻿
+
+Name                      : 12th Gen Intel(R) Core(TM) i5-1245U
+NumberOfCores             : 10
+NumberOfLogicalProcessors : 12
+MaxClockSpeed             : 1600
+
+
+

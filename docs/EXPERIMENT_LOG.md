@@ -24,3 +24,9 @@ synthetic site out-of-process, `crawl_kwargs_for(spec)`.
 
 Decision: small → 40 pages, large → 640 pages (targets ≈4 s and ≈70 s serial); medium kept
 at 220. The official numbers are the matrix runs below, not these.
+
+## 2026-12-16 — A3 crawl matrix (partial)
+- Command: `scripts/run_experiments.ps1` (started 21:17:33Z), stopped by user request after ~35 min.
+- Completed: small 65/65 runs, medium 60/65 runs, large 0 runs.
+- `py -3.14 -m experiments.run_matrix --summarize-only` and `py -3.14 -m experiments.plots` regenerated summary.csv and plots from the 125 raw rows.
+- To finish: `py -3.14 -m experiments.run_matrix --resume` (runs only the missing rows).
