@@ -227,6 +227,59 @@ neither `--max-pages` nor `--depth` truncates the crawl; `verify.py` includes th
 counterexamples (different URL set when max-pages binds; different depth/parent for the same
 URL) as explicit checks.
 
+## Hybrid Pipeline: I/O Threads → CPU Parse Pool (`--parse-mode`)
+
+| `--parse-mode` | Where parsing runs | Parallel parse on a GIL build? |
+|---|---|---|
+| `inline` *(default)* | inside the fetcher thread (original design) | no — BeautifulSoup tree building holds the GIL |
+| `thread` | separate parse **thread** pool fed by a bounded queue | no on a GIL build; yes on a free-threaded build |
+| `process` | one warm **ProcessPoolExecutor** (spawn) created once per run, fed by a bounded queue | yes — one GIL per process; costs pickling/IPC |
+
+Flags (parallel crawler): `--parse-mode {inline,thread,process}`, `--parse-workers N`
+(default = `--workers`), `--parse-queue-size Q` (default 32; fetchers block when it is
+full = backpressure). `--stability-check` requires `--parse-mode inline`.
+
+```powershell
+py -3.14 -m crawler.parallel sample_urls.txt -w 8 --parse-mode process --parse-workers 8 -o results.csv
+```
+
+Per-page stage timings are attached to `task_finished` events (`fetch_ms`, `queue_wait_ms`,
+`parse_ms`, `ipc_ms` = submit→result time minus in-worker parse time, `parse_worker`); the
+pool start-up cost is reported in the `parse_pool_ready` event and in the benchmark's
+`pool_startup_s` column. If a parse worker process dies, the run emits `parse_pool_failed`,
+re-parses affected pages inline, and still completes with identical output.
+
+### Free-threaded CPython 3.14 (no GIL)
+
+From the official docs — [Using Python on Windows](https://docs.python.org/3.14/using/windows.html)
+("Installing free-threaded binaries") and the
+[free-threading HOWTO](https://docs.python.org/3.14/howto/free-threading-python.html):
+
+* Install with the Python install manager: `py install 3.14t` (tags with a `t` suffix are the
+  free-threaded builds). The traditional python.org installer offers a
+  "Download free-threaded binaries" option under *Customize installation*.
+* Run it with `py -V:3.14t` (or `python3.14t.exe` when the global aliases directory is on `PATH`).
+* `python -VV` / `sys.version` contain "free-threading build"; `sys._is_gil_enabled()` reports
+  whether the GIL is actually disabled in the running process;
+  `sysconfig.get_config_var("Py_GIL_DISABLED")` identifies the build.
+* Importing a C extension not marked as free-threading-safe re-enables the GIL (with a warning).
+  `crawler/parser_backend.py` therefore probes, before bs4 is imported, whether the installed
+  lxml keeps the GIL disabled; if not, it uses bs4's pure-Python `html.parser` and blocks lxml
+  for that process. Override with `CRAWLER_HTML_PARSER=lxml|html.parser`. The chosen backend
+  and GIL status are recorded in `system_info.json` and in every benchmark row.
+* The free-threaded build needs its own packages: `py -V:3.14t -m pip install -r requirements.txt`.
+
+```powershell
+py -V:3.14t -m pytest -q
+py -3.14 -m experiments.gil_comparison --python "py -3.14" --python "py -V:3.14t" --out results/gil
+```
+
+`experiments/gil_comparison.py` compares, on a parse-heavy site (60 % ~200 KB, 40 % ~1 MB pages,
+5 ms latency): `threads` (inline parse), `hybrid-thread`, and `hybrid-process`, each against its
+own serial baseline, for every interpreter given. Because a free-threaded run may be forced onto
+`html.parser`, the GIL interpreter is measured with **both** `lxml` and `html.parser`, so the GIL
+effect can be read at equal backend.
+
 ## Architecture & Static vs. Dynamic Pages
 
 - **Worker Isolation & Single-Writer Guarantee:** Workers never write to `results.csv`, `pages.jsonl`, `changes.csv`, `snapshots/`, or shared lists. Each worker owns a thread-local `requests.Session` (and, when rendering, a thread-local Playwright browser) and returns a single immutable `CrawlResult`. Only the **main thread** owns `visited`, builds each BFS level deterministically, manages snapshots, and writes all output files once at the end.

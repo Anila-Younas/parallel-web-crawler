@@ -93,18 +93,21 @@ def test_matrix_end_to_end_tiny(tmp_path: Path) -> None:
         reader = csv.DictReader(handle)
         assert tuple(reader.fieldnames or ()) == RAW_FIELDS
         raw = list(reader)
-    # seq x2 + (threads, threads-streaming) x (p=1,2) x 2 reps
-    assert len(raw) == 2 + 2 * 2 * 2
+    # seq x2 + (threads, threads-streaming, hybrid-process) x (p=1,2) x 2 reps
+    assert len(raw) == 2 + 3 * 2 * 2
     assert all(r["verified"].startswith("PASS") for r in raw), [r["verified"] for r in raw]
     assert {r["gil_enabled"] for r in raw} <= {"True", "False"}
     orders = [[int(r["order_in_rep"]) for r in raw if r["rep"] == rep] for rep in ("1", "2")]
-    assert all(sorted(o) == list(range(1, 6)) for o in orders)
+    assert all(sorted(o) == list(range(1, 8)) for o in orders)
+    hybrid = [r for r in raw if r["variant"] == "hybrid-process"]
+    assert all(r["parse_mode"] == "process" and float(r["pool_startup_s"]) > 0 for r in hybrid)
+    assert all(r["parse_mode"] == "inline" for r in raw if r["variant"] != "hybrid-process")
 
     with (out / "summary.csv").open(encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         assert tuple(reader.fieldnames or ()) == SUMMARY_FIELDS
         summary = list(reader)
-    assert len(summary) == 5
+    assert len(summary) == 7
     info = json.loads((out / "system_info.json").read_text(encoding="utf-8"))
     for key in ("cpu", "physical_cores", "logical_cores", "ram_total_gb", "python_version", "gil_enabled", "packages", "timed_region"):
         assert key in info
@@ -122,8 +125,29 @@ def test_matrix_end_to_end_tiny(tmp_path: Path) -> None:
     names = {p.name for p in pngs}
     for metric in ("time", "speedup", "efficiency", "karpflatt"):
         assert f"crawl_threads_{metric}.png" in names
+    assert "crawl_hybrid-process_speedup.png" in names
     assert "crawl_variants_speedup_tiny.png" in names
     assert all(p.stat().st_size > 10_000 for p in pngs)
+
+
+def test_raw_writer_upgrades_old_header_losslessly(tmp_path: Path) -> None:
+    from experiments.run_matrix import RawRunWriter
+
+    path = tmp_path / "raw_runs.csv"
+    old_fields = RAW_FIELDS[:21]  # header written by the Phase 1 harness
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        w = csv.DictWriter(handle, fieldnames=old_fields)
+        w.writeheader()
+        w.writerow({k: f"v-{k}" for k in old_fields})
+    writer = RawRunWriter(path)
+    writer.write({k: "new" for k in RAW_FIELDS})
+    writer.close()
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        assert tuple(reader.fieldnames or ()) == RAW_FIELDS
+        rows = list(reader)
+    assert [rows[0][k] for k in old_fields] == [f"v-{k}" for k in old_fields]
+    assert rows[0]["parse_mode"] == "" and rows[1]["parse_mode"] == "new"
 
 
 def test_matrix_requires_seq_baseline(tmp_path: Path) -> None:

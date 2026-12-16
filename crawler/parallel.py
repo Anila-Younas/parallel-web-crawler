@@ -18,9 +18,9 @@ import sys
 import threading
 import time
 import warnings
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import requests
 
@@ -46,8 +46,13 @@ from crawler.common import (
     build_cli_summary,
     build_next_bfs_frontier,
     compute_worker_metrics,
+    FetchedPage,
+    ExtractedPageData,
     crawl_url,
+    fetch_page,
+    finish_fetched_page,
     load_urls,
+    should_render_page,
     order_entries_for_largest_first,
     prepare_bfs_state,
     run_monitored_crawl,
@@ -70,6 +75,12 @@ from crawler.frontier import (
     compute_url_priority,
     host_key_for_url,
     parse_focus_keywords,
+)
+from crawler.pipeline import (
+    DEFAULT_PARSE_MODE,
+    DEFAULT_PARSE_QUEUE_SIZE,
+    PARSE_MODES,
+    ParsePipeline,
 )
 from crawler.render import (
     DEFAULT_RENDER_MODE,
@@ -109,9 +120,19 @@ def crawl_entries_parallel(
     target_concurrency: float = DEFAULT_TARGET_CONCURRENCY,
     max_delay: float = DEFAULT_MAX_DELAY,
     worker_limit: int = DEFAULT_WORKER_LIMIT,
+    parse_mode: str = DEFAULT_PARSE_MODE,
+    parse_workers: int | None = None,
+    parse_queue_size: int = DEFAULT_PARSE_QUEUE_SIZE,
+    run_stats: dict[str, Any] | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
+
+    ``parse_mode`` selects where HTML parsing runs (see crawler/pipeline.py):
+    ``inline`` (in the fetcher thread, original behaviour), ``thread`` or
+    ``process`` (a separate parse pool of ``parse_workers`` fed through a
+    bounded queue of ``parse_queue_size`` fetched pages). ``run_stats``, if
+    given, is filled with per-run stage statistics (pool start-up, sums).
 
     Workers never write to CSV/JSONL/HTML or mutate shared visited/frontier state.
     Only the main thread collects results, updates visited, builds the next BFS
@@ -142,6 +163,21 @@ def crawl_entries_parallel(
         raise ValueError(
             f"Unsupported priority_mode {priority_mode!r}; expected {PRIORITY_MODES}"
         )
+    if parse_mode not in PARSE_MODES:
+        raise ValueError(f"Unsupported parse_mode {parse_mode!r}; expected {PARSE_MODES}")
+    if parse_mode != "inline" and stability_check:
+        raise ValueError(
+            "--stability-check re-fetches and re-parses inside the fetch thread; "
+            "use it with --parse-mode inline"
+        )
+    if parse_workers is None:
+        parse_workers = max_workers
+    if parse_mode != "inline":
+        oversub = validate_worker_count(parse_workers, limit=worker_limit, name="parse_workers")
+        if oversub is not None:
+            warnings.warn(oversub, WorkerOversubscriptionWarning, stacklevel=2)
+    if parse_queue_size < 1:
+        raise ValueError("parse_queue_size must be >= 1")
     if not entries:
         return []
 
@@ -216,6 +252,47 @@ def crawl_entries_parallel(
     def _worker_chunk(chunk: Sequence[tuple[int, UrlEntry]]) -> list[tuple[int, CrawlResult]]:
         return [(idx, _worker(entry)) for idx, entry in chunk]
 
+    # --- pipeline stage functions (parse_mode thread/process) -------------------
+    def _fetch(entry: UrlEntry) -> CrawlResult | FetchedPage:
+        return fetch_page(
+            entry,
+            session=_get_thread_session(),
+            timeout=timeout,
+            min_delay=min_delay,
+            max_retries=max_retries,
+            respect_robots=respect_robots,
+            robots_cache=robots_cache,
+            rate_limiter=rate_limiter,
+            user_agent=user_agent,
+            snapshot_hint=(snapshot_hints.get(entry.url) if snapshot_hints else None),
+            stability_check=False,
+            max_bytes=max_bytes,
+            autothrottle=throttle_ctrl,
+            on_event=on_event,
+            run_start_perf=run_t0,
+        )
+
+    def _finish(
+        fetched: FetchedPage, extracted: ExtractedPageData, parse_ms: float, **stage: Any
+    ) -> CrawlResult:
+        return finish_fetched_page(
+            fetched,
+            extracted,
+            parse_ms,
+            save_html=save_html,
+            render_mode=render_mode,
+            render_manager=render_manager,
+            timeout=timeout,
+            user_agent=user_agent,
+            max_bytes=max_bytes,
+            on_event=on_event,
+            run_start_perf=run_t0,
+            **stage,
+        )
+
+    def _resolve(item: CrawlResult | Future) -> CrawlResult:
+        return item.result() if isinstance(item, Future) else item
+
     if max_depth == 0:
         frontier = list(entries)
         visited: set[str] = set()
@@ -253,8 +330,34 @@ def crawl_entries_parallel(
             ),
         )
 
+    pipeline: ParsePipeline | None = None
     try:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        if parse_mode == "inline":
+            stage_cm: Any = ThreadPoolExecutor(max_workers=max_workers)
+        else:
+            pipeline = ParsePipeline(
+                fetch_workers=max_workers,
+                parse_mode=parse_mode,
+                parse_workers=parse_workers,
+                queue_size=parse_queue_size,
+                fetch_fn=_fetch,
+                finish_fn=_finish,
+                needs_followup=lambda ex: should_render_page(ex, render_mode),
+                on_event=on_event,
+                run_start_perf=run_t0,
+            )
+            stage_cm = pipeline
+        with stage_cm as executor:
+            if pipeline is None:
+                def submit_entry(entry: UrlEntry) -> Future:
+                    return executor.submit(_worker, entry)
+
+                def submit_chunk(chunk: Sequence[tuple[int, UrlEntry]]) -> Future:
+                    return executor.submit(_worker_chunk, chunk)
+            else:
+                submit_entry = pipeline.submit
+                submit_chunk = pipeline.submit_chunk
+
             if frontier_mode == "streaming":
                 mercator = MercatorFrontier(
                     priority_mode=priority_mode,
@@ -274,7 +377,7 @@ def crawl_entries_parallel(
                         next_entry = mercator.pop_ready(time.monotonic())
                         if next_entry is None:
                             break
-                        fut = executor.submit(_worker, next_entry)
+                        fut = submit_entry(next_entry)
                         pending_futures[fut] = (
                             next_entry,
                             host_key_for_url(next_entry.url),
@@ -351,6 +454,7 @@ def crawl_entries_parallel(
                         in_flight=len(pending_futures),
                         completed=len(all_results),
                         host_stats=mercator.host_stats(),
+                        **(pipeline.stats() if pipeline is not None else {}),
                     )
 
                 all_results.sort(key=lambda r: (r.depth, r.id))
@@ -375,10 +479,10 @@ def crawl_entries_parallel(
                         num_chunks = min(max_workers, len(frontier))
                         indexed = list(enumerate(frontier))
                         chunks = [indexed[i::num_chunks] for i in range(num_chunks)]
-                        chunk_futures = [executor.submit(_worker_chunk, ch) for ch in chunks]
+                        chunk_futures = [submit_chunk(ch) for ch in chunks]
                         for future in as_completed(chunk_futures):
                             for idx, record in future.result():
-                                ordered_level[idx] = record
+                                ordered_level[idx] = _resolve(record)
                     else:
                         if schedule == "largest-first":
                             submission_pairs = order_entries_for_largest_first(
@@ -390,7 +494,7 @@ def crawl_entries_parallel(
                             submission_pairs = list(enumerate(frontier))
 
                         future_to_index = {
-                            executor.submit(_worker, entry): orig_idx
+                            submit_entry(entry): orig_idx
                             for orig_idx, entry in submission_pairs
                         }
                         for future in as_completed(future_to_index):
@@ -421,6 +525,20 @@ def crawl_entries_parallel(
 
     elapsed = time.perf_counter() - run_t0
     metrics = compute_worker_metrics(all_results, elapsed, max_workers)
+    stage_stats: dict[str, Any] = {
+        "parse_mode": parse_mode,
+        "parse_workers": parse_workers if parse_mode != "inline" else max_workers,
+        "parse_queue_size": parse_queue_size if parse_mode != "inline" else 0,
+        "pool_startup_ms": round(pipeline.pool_startup_ms, 3) if pipeline else 0.0,
+        "fallback_parsed": pipeline.stats()["fallback_parsed"] if pipeline else 0,
+        "pool_broken": pipeline.stats()["pool_broken"] if pipeline else None,
+        "sum_queue_wait_ms": round(sum(r.queue_wait_ms for r in all_results), 3),
+        "sum_ipc_ms": round(sum(r.ipc_ms for r in all_results), 3),
+        "sum_fetch_ms": round(sum(r.fetch_ms for r in all_results), 3),
+        "sum_parse_ms": round(sum(r.parse_ms for r in all_results), 3),
+    }
+    if run_stats is not None:
+        run_stats.update(stage_stats)
     emit_event(
         on_event,
         "run_finished",
@@ -433,6 +551,7 @@ def crawl_entries_parallel(
         utilization=metrics["utilization"],
         imbalance=metrics["imbalance"],
         per_worker_busy_s=metrics["per_worker_busy_s"],
+        **stage_stats,
     )
     return all_results
 
@@ -473,6 +592,9 @@ def crawl_parallel(
     target_concurrency: float = DEFAULT_TARGET_CONCURRENCY,
     max_delay: float = DEFAULT_MAX_DELAY,
     worker_limit: int = DEFAULT_WORKER_LIMIT,
+    parse_mode: str = DEFAULT_PARSE_MODE,
+    parse_workers: int | None = None,
+    parse_queue_size: int = DEFAULT_PARSE_QUEUE_SIZE,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
@@ -508,6 +630,9 @@ def crawl_parallel(
             target_concurrency=target_concurrency,
             max_delay=max_delay,
             worker_limit=worker_limit,
+            parse_mode=parse_mode,
+            parse_workers=parse_workers,
+            parse_queue_size=parse_queue_size,
             on_event=on_event,
         ),
         output_path,
@@ -648,6 +773,27 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--parse-mode",
+        choices=list(PARSE_MODES),
+        default=DEFAULT_PARSE_MODE,
+        help=(
+            "Where HTML parsing runs: inline in the fetch thread (default), a "
+            "separate thread pool, or a warm process pool fed by a bounded queue."
+        ),
+    )
+    parser.add_argument(
+        "--parse-workers",
+        type=int,
+        default=None,
+        help="Parse pool size for --parse-mode thread|process (default: = --workers).",
+    )
+    parser.add_argument(
+        "--parse-queue-size",
+        type=int,
+        default=DEFAULT_PARSE_QUEUE_SIZE,
+        help=f"Bounded fetched-page queue between fetch and parse stages (default: {DEFAULT_PARSE_QUEUE_SIZE}).",
+    )
+    parser.add_argument(
         "--worker-limit",
         type=int,
         default=DEFAULT_WORKER_LIMIT,
@@ -762,6 +908,9 @@ def _run_cli_crawl(args: argparse.Namespace) -> list[CrawlResult]:
         target_concurrency=args.target_concurrency,
         max_delay=args.max_delay,
         worker_limit=args.worker_limit,
+        parse_mode=args.parse_mode,
+        parse_workers=args.parse_workers,
+        parse_queue_size=args.parse_queue_size,
     )
 
 

@@ -97,6 +97,14 @@ RAW_FIELDS: tuple[str, ...] = (
     "gil_enabled",
     "python_version",
     "per_host_concurrency",
+    "parse_mode",
+    "parse_workers",
+    "pool_startup_s",
+    "sum_queue_wait_s",
+    "sum_ipc_s",
+    "free_threaded_build",
+    "bs4_parser",
+    "git_commit",
 )
 SUMMARY_FIELDS: tuple[str, ...] = (
     "suite",
@@ -124,7 +132,7 @@ SUMMARY_FIELDS: tuple[str, ...] = (
 # Variants
 # ---------------------------------------------------------------------------
 
-RunFn = Callable[[list[UrlEntry], int, dict[str, Any], SiteSpec], list[CrawlResult]]
+RunFn = Callable[..., list[CrawlResult]]
 
 
 @dataclass(frozen=True)
@@ -143,26 +151,51 @@ def _per_host_concurrency(workers: int, spec: SiteSpec) -> int:
     return max(1, math.ceil(workers / spec.effective_hosts))
 
 
-def _run_seq(entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec) -> list[CrawlResult]:
+def _run_seq(
+    entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec, stats: dict[str, Any]
+) -> list[CrawlResult]:
+    stats["parse_mode"] = "inline"
     return crawl_entries_sequential(entries, frontier_mode="level", **kw)
 
 
-def _run_threads(entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec) -> list[CrawlResult]:
+def _run_threads(
+    entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec, stats: dict[str, Any]
+) -> list[CrawlResult]:
     return crawl_entries_parallel(
-        entries, max_workers=workers, frontier_mode="level", schedule="dynamic", **kw
+        entries, max_workers=workers, frontier_mode="level", schedule="dynamic", run_stats=stats, **kw
     )
 
 
 def _run_threads_streaming(
-    entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec
+    entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec, stats: dict[str, Any]
 ) -> list[CrawlResult]:
     return crawl_entries_parallel(
         entries,
         max_workers=workers,
         frontier_mode="streaming",
         per_host_concurrency=_per_host_concurrency(workers, spec),
+        run_stats=stats,
         **kw,
     )
+
+
+def _hybrid(parse_mode: str) -> RunFn:
+    def _run(
+        entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec, stats: dict[str, Any]
+    ) -> list[CrawlResult]:
+        # p fetch threads AND p parse workers: p is the width of both stages.
+        return crawl_entries_parallel(
+            entries,
+            max_workers=workers,
+            frontier_mode="level",
+            schedule="dynamic",
+            parse_mode=parse_mode,
+            parse_workers=workers,
+            run_stats=stats,
+            **kw,
+        )
+
+    return _run
 
 
 VARIANTS: dict[str, Variant] = {
@@ -183,7 +216,23 @@ VARIANTS: dict[str, Variant] = {
         "ThreadPoolExecutor, Mercator streaming frontier (no level barrier), inline parse",
         _run_threads_streaming,
     ),
+    "hybrid-thread": Variant(
+        "hybrid-thread",
+        True,
+        EXACT,
+        "p fetch threads -> bounded queue -> p parse THREADS (level BFS); GIL-bound on a GIL build",
+        _hybrid("thread"),
+    ),
+    "hybrid-process": Variant(
+        "hybrid-process",
+        True,
+        EXACT,
+        "p fetch threads -> bounded queue -> one warm pool of p parse PROCESSES (level BFS; "
+        "pool start-up inside the timed region, also reported as pool_startup_s)",
+        _hybrid("process"),
+    ),
 }
+DEFAULT_VARIANTS: tuple[str, ...] = ("seq", "threads", "threads-streaming", "hybrid-process")
 
 
 # ---------------------------------------------------------------------------
@@ -335,11 +384,30 @@ def write_summary(path: Path, summary: Sequence[dict[str, Any]]) -> None:
 
 
 class RawRunWriter:
-    """Append-only raw_runs.csv writer; flushes every row so crashes lose nothing."""
+    """Append-only raw_runs.csv writer; flushes every row so crashes lose nothing.
+
+    If an existing file has an older header (fewer columns), it is rewritten
+    once with the current header; old rows keep every value and get blanks in
+    the new columns. No measurement is altered or dropped.
+    """
 
     def __init__(self, path: Path) -> None:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > 0:
+            with path.open("r", encoding="utf-8", newline="") as handle:
+                reader = csv.DictReader(handle)
+                old_fields = tuple(reader.fieldnames or ())
+                old_rows = list(reader)
+            if old_fields != RAW_FIELDS:
+                missing = [f for f in old_fields if f not in RAW_FIELDS]
+                if missing:
+                    raise ValueError(f"{path} has unknown columns {missing}; refusing to rewrite")
+                with path.open("w", encoding="utf-8", newline="") as handle:
+                    writer = csv.DictWriter(handle, fieldnames=RAW_FIELDS)
+                    writer.writeheader()
+                    for row in old_rows:
+                        writer.writerow({k: row.get(k, "") for k in RAW_FIELDS})
         new_file = not path.exists() or path.stat().st_size == 0
         self._handle = path.open("a", encoding="utf-8", newline="")
         self._writer = csv.DictWriter(self._handle, fieldnames=RAW_FIELDS)
@@ -370,12 +438,13 @@ def _timed_run(
     workers: int,
     kw: dict[str, Any],
     spec: SiteSpec,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[float, list[CrawlResult]]:
     gc.collect()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", WorkerOversubscriptionWarning)
         t0 = time.perf_counter()
-        results = variant.run(entries, workers, kw, spec)
+        results = variant.run(entries, workers, kw, spec, stats if stats is not None else {})
         t1 = time.perf_counter()
     return t1 - t0, results
 
@@ -479,7 +548,8 @@ def run_matrix(
                             continue
                         variant = VARIANTS[vname]
                         started = datetime.now(timezone.utc).isoformat()
-                        wall, results = _timed_run(variant, entries, p, kw, spec)
+                        stats: dict[str, Any] = {}
+                        wall, results = _timed_run(variant, entries, p, kw, spec, stats)
                         row = {
                             "run_uid": uuid.uuid4().hex[:12],
                             "started_at_utc": started,
@@ -504,6 +574,15 @@ def run_matrix(
                             "per_host_concurrency": (
                                 _per_host_concurrency(p, spec) if vname == "threads-streaming" else ""
                             ),
+                            "parse_mode": stats.get("parse_mode", "inline"),
+                            "parse_workers": stats.get("parse_workers", p),
+                            "pool_startup_s": stats.get("pool_startup_ms", 0.0) / 1000.0,
+                            "sum_queue_wait_s": stats.get("sum_queue_wait_ms", 0.0) / 1000.0,
+                            "sum_ipc_s": stats.get("sum_ipc_ms", 0.0) / 1000.0,
+                            "free_threaded_build": sysinfo["free_threaded_build"],
+                            "bs4_parser": sysinfo["bs4_parser"],
+                            "git_commit": (sysinfo.get("git_commit") or "")[:12]
+                            + ("+dirty" if sysinfo.get("git_dirty") else ""),
                         }
                         writer.write(row)
                         del results
@@ -547,7 +626,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="CSC-440 A3 benchmark matrix (serial vs parallel crawl, 3 input sizes)."
     )
     parser.add_argument("--sizes", nargs="+", default=list(DEFAULT_SIZES), choices=sorted(PRESETS))
-    parser.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=sorted(VARIANTS))
+    parser.add_argument("--variants", nargs="+", default=list(DEFAULT_VARIANTS), choices=sorted(VARIANTS))
     parser.add_argument("--workers", nargs="+", type=int, default=list(DEFAULT_WORKERS))
     parser.add_argument("--reps", type=int, default=DEFAULT_REPS)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
