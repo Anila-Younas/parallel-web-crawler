@@ -29,7 +29,7 @@ This repository implements a complete **sequential baseline** and **`concurrent.
 │   ├── render.py                     # Optional per-thread Playwright JS rendering manager (--render, --render-workers)
 │   ├── snapshots.py                  # Noise-normalized hashing, snapshot persistence, conditional GET, difflib changes.csv
 │   ├── sequential.py                 # Sequential baseline crawler and CLI
-│   └── parallel.py                   # ThreadPoolExecutor parallel crawler and CLI (max 8 workers)
+│   └── parallel.py                   # ThreadPoolExecutor parallel crawler and CLI (1..--worker-limit workers, ≤64)
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py                   # Local ThreadingHTTPServer (static, js-app, next-data, changing, volatile, etag, huge, slow-drip, BFS site)
@@ -137,7 +137,8 @@ This repository implements a complete **sequential baseline** and **`concurrent.
 | `--monitor-interval` | `0.0` | Seconds to wait between monitoring runs |
 | `--max-bytes` | `2097152` (2 MiB) | Streaming byte cap per response (`truncated=true` if exceeded) |
 | `--schedule` *(parallel)* | `dynamic` | Scheduling strategy: `static-chunks`, `dynamic`, or `largest-first` |
-| `-w`, `--workers` *(parallel)* | `4` | Worker threads (`1..8` max) |
+| `-w`, `--workers` *(parallel)* | `4` | Worker threads, `1..--worker-limit`; prints a warning on stderr when above `os.cpu_count()` |
+| `--worker-limit` *(parallel)* | `64` | Upper bound accepted for `--workers` (itself capped at 64) |
 | `-t`, `--timeout` | `10.0` | Total per-request deadline / socket timeout (seconds) |
 | `-d`, `--delay` | `0.1` | Polite per-host minimum delay (seconds) |
 | `-r`, `--retries` | `0` | Bounded retries on transient timeouts, connection errors, or `429`/`5xx` |

@@ -15,6 +15,7 @@ import csv
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import statistics
 import threading
@@ -141,6 +142,47 @@ BINARY_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 BS4_PARSER: str = "lxml" if importlib.util.find_spec("lxml") is not None else "html.parser"
+
+# Upper bound for any configurable worker limit. Threads in this crawler are
+# I/O-bound, so p > os.cpu_count() is legal, but it is flagged because CPU-side
+# stages (parsing) cannot speed up past the core count and the benchmark
+# matrix (p = 1..12 on a 12-logical-core machine) should stay interpretable.
+ABSOLUTE_MAX_WORKERS: int = 64
+DEFAULT_WORKER_LIMIT: int = ABSOLUTE_MAX_WORKERS
+
+
+class WorkerOversubscriptionWarning(UserWarning):
+    """Requested worker count exceeds os.cpu_count() (logical CPUs)."""
+
+
+def validate_worker_count(
+    workers: int,
+    *,
+    limit: int = DEFAULT_WORKER_LIMIT,
+    name: str = "max_workers",
+) -> str | None:
+    """Validate ``1 <= workers <= limit <= ABSOLUTE_MAX_WORKERS``.
+
+    Raises ValueError on an invalid count or limit. Returns a human-readable
+    oversubscription message when ``workers > os.cpu_count()``, else None.
+    The caller decides how to surface that message (warnings.warn / stderr).
+    """
+    if limit < 1 or limit > ABSOLUTE_MAX_WORKERS:
+        raise ValueError(
+            f"worker limit must be between 1 and {ABSOLUTE_MAX_WORKERS}, got {limit}"
+        )
+    if workers < 1:
+        raise ValueError(f"{name} must be at least 1")
+    if workers > limit:
+        raise ValueError(f"{name}={workers} exceeds the configured limit {limit}")
+    cpus = os.cpu_count() or 1
+    if workers > cpus:
+        return (
+            f"{name}={workers} exceeds os.cpu_count()={cpus}; threads will "
+            f"oversubscribe the logical CPUs (acceptable for I/O waits, but "
+            f"CPU-bound stages cannot speed up beyond {cpus})."
+        )
+    return None
 
 
 def _proxies_for_url(url: str) -> dict[str, str] | None:
@@ -544,7 +586,10 @@ def load_urls(file_path: str | Path) -> list[UrlEntry]:
     seen: set[str] = set()
     entries: list[UrlEntry] = []
 
-    with path.open("r", encoding="utf-8") as handle:
+    # utf-8-sig strips a leading BOM, which Windows PowerShell 5.1
+    # (Set-Content/Out-File -Encoding utf8) and Notepad write by default;
+    # otherwise U+FEFF would become part of the first URL.
+    with path.open("r", encoding="utf-8-sig") as handle:
         for raw_line in handle:
             url = raw_line.strip()
             if not url or url in seen:

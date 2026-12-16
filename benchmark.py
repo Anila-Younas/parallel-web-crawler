@@ -39,6 +39,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from crawler.common import (  # noqa: E402
     DEFAULT_DELAY,
+    ABSOLUTE_MAX_WORKERS,
     DEFAULT_MAX_BYTES,
     SCHEDULE_STRATEGIES,
     UrlEntry,
@@ -51,7 +52,7 @@ from crawler.sequential import crawl_entries_sequential  # noqa: E402
 
 URL_COUNTS: tuple[int, ...] = (10, 30, 60, 100)
 WORKER_COUNTS: tuple[int, ...] = (1, 2, 4, 8)
-MAX_WORKERS_LIMIT: int = 8
+MAX_WORKERS_LIMIT: int = ABSOLUTE_MAX_WORKERS
 DEFAULT_REPETITIONS: int = 5
 DEFAULT_SERVER_LATENCY: float = 0.03
 DEFAULT_HOST_COUNT: int = 10
@@ -379,7 +380,7 @@ def _benchmark_entry_groups(
 
             # Untimed warm-up (DNS/TLS/imports/local socket buffers) before timing
             # so the first timed configuration never absorbs cold-start bias.
-            warmup_workers = min(MAX_WORKERS_LIMIT, max(1, len(entries)))
+            warmup_workers = min(max(worker_counts), max(1, len(entries)))
             _ = crawl_entries_parallel(
                 entries,
                 max_workers=warmup_workers,
@@ -634,7 +635,7 @@ def _run_uneven_benchmark(
         # Untimed warm-up across all 40 uneven URLs
         _ = crawl_entries_parallel(
             entries,
-            max_workers=min(MAX_WORKERS_LIMIT, len(entries)),
+            max_workers=min(max(worker_counts), len(entries)),
             timeout=timeout,
             min_delay=min_delay,
             respect_robots=True,

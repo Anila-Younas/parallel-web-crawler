@@ -17,6 +17,7 @@ import argparse
 import sys
 import threading
 import time
+import warnings
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Sequence
@@ -34,6 +35,7 @@ from crawler.common import (
     DEFAULT_STABILITY_DELAY,
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
+    DEFAULT_WORKER_LIMIT,
     SCHEDULE_STRATEGIES,
     CrawlResult,
     HostRateLimiter,
@@ -49,6 +51,8 @@ from crawler.common import (
     order_entries_for_largest_first,
     prepare_bfs_state,
     run_monitored_crawl,
+    validate_worker_count,
+    WorkerOversubscriptionWarning,
 )
 from crawler.autothrottle import (
     DEFAULT_MAX_DELAY,
@@ -104,6 +108,7 @@ def crawl_entries_parallel(
     autothrottle: bool = False,
     target_concurrency: float = DEFAULT_TARGET_CONCURRENCY,
     max_delay: float = DEFAULT_MAX_DELAY,
+    worker_limit: int = DEFAULT_WORKER_LIMIT,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Crawl URL entries concurrently using ThreadPoolExecutor and level-by-level BFS.
@@ -112,10 +117,9 @@ def crawl_entries_parallel(
     Only the main thread collects results, updates visited, builds the next BFS
     frontier in deterministic discovery order, and writes output files once.
     """
-    if max_workers < 1:
-        raise ValueError("max_workers must be at least 1")
-    if max_workers > 8:
-        raise ValueError("max_workers must not exceed 8")
+    oversubscription = validate_worker_count(max_workers, limit=worker_limit)
+    if oversubscription is not None:
+        warnings.warn(oversubscription, WorkerOversubscriptionWarning, stacklevel=2)
     if max_depth < 0:
         raise ValueError("max_depth must be >= 0")
     if max_pages < 1:
@@ -468,6 +472,7 @@ def crawl_parallel(
     autothrottle: bool = False,
     target_concurrency: float = DEFAULT_TARGET_CONCURRENCY,
     max_delay: float = DEFAULT_MAX_DELAY,
+    worker_limit: int = DEFAULT_WORKER_LIMIT,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
@@ -502,6 +507,7 @@ def crawl_parallel(
             autothrottle=autothrottle,
             target_concurrency=target_concurrency,
             max_delay=max_delay,
+            worker_limit=worker_limit,
             on_event=on_event,
         ),
         output_path,
@@ -636,7 +642,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--workers",
         type=int,
         default=4,
-        help="Number of ThreadPoolExecutor worker threads, max 8 (default: 4).",
+        help=(
+            "Number of ThreadPoolExecutor worker threads, 1..--worker-limit "
+            "(default: 4). A warning is printed when above os.cpu_count()."
+        ),
+    )
+    parser.add_argument(
+        "--worker-limit",
+        type=int,
+        default=DEFAULT_WORKER_LIMIT,
+        help=(
+            f"Upper bound accepted for --workers, at most {DEFAULT_WORKER_LIMIT} "
+            f"(default: {DEFAULT_WORKER_LIMIT})."
+        ),
     )
     parser.add_argument(
         "-t",
@@ -688,9 +706,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for the parallel crawler."""
-    args = _build_arg_parser().parse_args(argv)
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        oversubscription = validate_worker_count(
+            args.workers, limit=args.worker_limit, name="--workers"
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if oversubscription is not None:
+        print(f"WARNING: {oversubscription}", file=sys.stderr)
     start = time.perf_counter()
-    results = crawl_parallel(
+    with warnings.catch_warnings():
+        # Already reported once on stderr above; do not repeat per monitor run.
+        warnings.simplefilter("ignore", WorkerOversubscriptionWarning)
+        results = _run_cli_crawl(args)
+    elapsed = time.perf_counter() - start
+    metrics = compute_worker_metrics(results, elapsed, args.workers)
+    print(build_cli_summary(results, elapsed))
+    print(
+        f"Worker metrics ({args.schedule}, p={args.workers}): "
+        f"utilization={metrics['utilization']:.1%}, imbalance={metrics['imbalance']:.2f}x"
+    )
+    return 0
+
+
+def _run_cli_crawl(args: argparse.Namespace) -> list[CrawlResult]:
+    return crawl_parallel(
         args.input_file,
         args.output,
         max_workers=args.workers,
@@ -719,15 +761,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         autothrottle=args.autothrottle,
         target_concurrency=args.target_concurrency,
         max_delay=args.max_delay,
+        worker_limit=args.worker_limit,
     )
-    elapsed = time.perf_counter() - start
-    metrics = compute_worker_metrics(results, elapsed, args.workers)
-    print(build_cli_summary(results, elapsed))
-    print(
-        f"Worker metrics ({args.schedule}, p={args.workers}): "
-        f"utilization={metrics['utilization']:.1%}, imbalance={metrics['imbalance']:.2f}x"
-    )
-    return 0
 
 
 if __name__ == "__main__":
