@@ -351,3 +351,19 @@ Workload: `80%` ~5 KB (`32` URLs), `15%` ~200 KB (`6` URLs), `5%` ~3 MB (`2` URL
 1. **10elements/crawler** (`https://github.com/10elements/crawler`) — *License:* No `LICENSE` file or explicit license terms are present (`README.md` leaves `## License` blank); default copyright applies, and no code was copied or imported. Learned `ThreadPoolExecutor` setup and GIL concurrency tradeoffs.
 2. **erikvanzijst Python crawler gist** (`https://gist.github.com/71fc21fb10b8a112b741b7c152cb6248`) — *License:* No `LICENSE` file or license header present; default copyright applies, and no code was copied or imported. Learned comparable `st.py`/`mt.py`/`mp.py` architecture and why thread-local `requests.Session` + worker return records avoid shared-state races.
 3. **Academic & Technical References:** Cho & Garcia-Molina (*Parallel Crawlers*, WWW 2002), Heydon & Najork (*Mercator*, 1999), Python Standard Library docs (`concurrent.futures`, `urllib.robotparser`, `urllib.parse`, `difflib`, `csv`, `threading`, `time.perf_counter`), Requests docs, Beautiful Soup 4 docs, and Playwright Python docs.
+
+## Corpus Analytics (Phase 3)
+
+```powershell
+py -3.14 -m analytics.corpus generate --docs small --out corpus.db     # or: import results\pages.jsonl
+py -3.14 -m analytics dedup    --db corpus.db --workers 4 --scheme dynamic   # MinHash + LSH + union-find
+py -3.14 -m analytics pagerank --db corpus.db --workers 4 --partition nnz
+py -3.14 -m analytics search   "query words" --db corpus.db --workers 4 -k 10  # MapReduce TF-IDF
+py -3.14 -m analytics.bench                                             # A3 matrix -> results\analytics\
+```
+
+`--workers 1` is the serial baseline. Sizes: small/medium/large = 5k/20k/50k documents
+(PageRank: 200k/800k/2M-node generated graphs). Every parallel run is checked against
+the serial result: identical clusters and postings, PageRank ranks within 1e-9.
+Variants: `static`, `cyclic`, `dynamic` partitioning for MinHash and TF-IDF; `rows` vs
+`nnz` row blocks for PageRank. Each raw row records imbalance = max(busy)/mean(busy) − 1.

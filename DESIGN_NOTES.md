@@ -27,3 +27,10 @@ Instead of only fetching titles and link counts, every page is streamed and pars
   - At `p = 4`: `static-chunks` took `3.9841s` (`1.30x`, `38.4%` util, `2.60x` imbalance); `dynamic` took `3.3487s` (`1.55x`, `58.0%` util, `1.72x` imbalance); **`largest-first` (LPT)** achieved **`3.0303s` (`1.72x`, `64.7%` util, `1.54x` imbalance)** by starting the `3 MB` pages early.
   - At `p = 8`: `largest-first` reached `3.0823s` (`1.69x`, `2.37x` imbalance) vs `dynamic` `3.1575s` (`1.65x`, `2.73x` imbalance) and `static-chunks` `3.1544s` (`1.65x`, `2.81x` imbalance).
 - **GIL impact & ProcessPool evaluation:** Sequential fetch vs. parse split showed parsing takes `9.23ms` (`38.4%`) on ~5 KB pages, `79.61ms` (`50.8%`) on ~200 KB pages, and **`878.37ms` (`53.2%`) on ~3 MB pages**. Because Python HTML parsing (`html.parser`) is CPU-bound under the GIL, total speedup caps around `~1.7x` on uneven heavy-HTML mixes. Offloading `2 × 3 MB` parses to a *warm* `ProcessPoolExecutor(2)` cut parse time from `1.855s` to `1.077s`, but a *cold* Windows `spawn` `ProcessPoolExecutor(2)` took `1.835s` (~0.76s spawn/IPC overhead), so process-pool parsing was intentionally skipped.
+
+## Phase 3 analytics: synchronization notes
+- Coordinator owns all SharedMemory blocks (create/unlink); workers attach and return results, writing only disjoint slices (PageRank x'[lo:hi], partial[wid]).
+- MinHash: map (signatures) in a process pool; LSH banding + union-find in the coordinator (serial fraction).
+- TF-IDF: map → coordinator shuffle by crc32(term) % R → R reducers → coordinator sums per-doc squared-weight partials (reduction, fixed order).
+- PageRank: two barriers per iteration (A: contrib/dangling published, B: blocks + partial L1 written); coordinator sums partials and decides stop. Every party calls each barrier the same number of times → no deadlock; a failing worker aborts the barrier → RuntimeError in the coordinator.
+- Equality: bincount sums each row in the same edge order as the serial code, so ranks are identical; TF-IDF norms differ only by summation order (checked at 1e-12 relative).

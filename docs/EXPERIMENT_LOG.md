@@ -30,3 +30,13 @@ at 220. The official numbers are the matrix runs below, not these.
 - Completed: small 65/65 runs, medium 60/65 runs, large 0 runs.
 - `py -3.14 -m experiments.run_matrix --summarize-only` and `py -3.14 -m experiments.plots` regenerated summary.csv and plots from the 125 raw rows.
 - To finish: `py -3.14 -m experiments.run_matrix --resume` (runs only the missing rows).
+
+## 2026-12-17 — Phase 3 analytics serial calibration (py -3.14, GIL build)
+One serial run each (scratch script calling the library functions, seed 440):
+
+| size | docs / nodes | MinHash+LSH | TF-IDF index | PageRank (27 iters) |
+|---|---|---|---|---|
+| small | 5,000 docs / 200k nodes (1.60M edges) | 1.52 s | 1.07 s | 0.51 s |
+| large | 50,000 docs / 2M nodes (16.0M edges) | 11.02 s | 9.06 s | 10.21 s |
+
+Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics/).
