@@ -82,3 +82,8 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 `py -3.14 -m experiments.backpressure --size medium --queues 1 4 32 100000 --mixes 8x2 8x8 --reps 3` -> `results/backpressure/` (24 runs, all verified exact).
 8x2 (parse-bound): queue 1 -> 9.20 s, 38.3 s fetch-blocked, 503 MB; unbounded -> 8.35 s, 79 items queued, 532 MB.
 8x8 (balanced): 6.54-7.06 s at every queue size; the queue never goes past 17 items.
+
+## 2026-12-21 Step 4: parser backends and the GIL
+
+`py -3.14 -m experiments.parser_agreement --size small` -> `results/parsers/agreement.json`: lxml and html.parser give the same title, headings, text, links, images, page type and content hash on all 39 pages (the synthetic HTML is well-formed, so this does not test broken markup).
+`py -3.14 -m experiments.gil_comparison --parsers lxml html.parser --workers 1 2 4 8 --reps 3 --pages 100` -> `results/gil/` (all verified). GIL build only; Python 3.14t (free-threaded) is not installed, so the no-GIL column is not measured.

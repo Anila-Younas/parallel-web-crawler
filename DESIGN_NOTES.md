@@ -149,3 +149,17 @@ The fetch -> parse queue is a bounded `queue.Queue`. Fetch threads `put()` and b
 | 8x8 | unbounded | 6.60 | 0.0 | 17 | 948 |
 
 When parsing is the bottleneck (8x2), a small queue makes fetch threads wait and costs about 10% wall time; a big queue removes the wait but holds more pages in memory. With enough parsers (8x8) the queue size makes no measurable difference. Memory is set mainly by the number of parse processes, not by the queue.
+
+## Step 4: parser backends and the GIL
+
+100 CPU-heavy pages, Python 3.14.7 with the GIL, 3 reps (`results/gil/summary.csv`). Speedup over the sequential crawler with the same parser:
+
+| variant | parser | p=2 | p=4 | p=8 |
+|---|---|---|---|---|
+| threads | lxml | 0.92 | 0.81 | 0.77 |
+| threads | html.parser | 1.03 | 1.02 | 1.01 |
+| hybrid-thread | lxml | 0.92 | 0.77 | 0.73 |
+| hybrid-process | lxml | 1.52 | 2.03 | 2.47 |
+| hybrid-process | html.parser | 1.52 | 2.04 | 2.44 |
+
+Parsing holds the GIL, so threads give no speedup; with lxml they are slower than sequential (contention between threads). Only separate processes scale; the Amdahl fit gives a serial fraction of about 0.32 for hybrid-process. The two parsers produce identical extracted fields on the synthetic site (`results/parsers/agreement.json`). Free-threaded 3.14t was not measured (not installed).
