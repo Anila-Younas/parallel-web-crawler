@@ -39,3 +39,51 @@ Instead of only fetching titles and link counts, every page is streamed and pars
 - The dispatcher thread decodes and scans the page (one linear regex pass). It then submits k fragment tasks while holding the page's single parse slot.
 - A per-page countdown (lock + counter) runs in the future callbacks. The last fragment to finish merges the parts and releases the slot. Merging happens in the coordinator-side callback; workers only return immutable PageParts.
 - If the merged visible text is shorter than 200 characters, the page is re-parsed whole on a fetch thread (the dynamic-page heuristic needs the full DOM). A BrokenProcessPool triggers the same fallback as whole-page parsing.
+
+## A3 benchmark observations (2026-12-20 run)
+
+Numbers: `results/summary.csv` (means of 5 runs) and column means from `results/raw_runs.csv`.
+"Likely" marks an interpretation that was not measured separately.
+
+**Threads vs hybrid-process (best mean speedup)**
+
+| size | T_seq (s) | threads | hybrid-process |
+|---|---|---|---|
+| small | 4.34 | 2.10x (p=8) | 1.47x (p=4) |
+| medium | 22.60 | 1.73x (p=4) | 3.67x (p=8) |
+| large | 65.73 | 1.89x (p=4) | 6.40x (p=8) |
+
+- Small: threads win. Hybrid pool start-up is 0.59 s of 2.95 s at p=4 and 1.15 s of 3.44 s at p=12.
+- Parsing is 40% / 42% / 42% of serial time (small / medium / large), which the GIL serializes under threads.
+- Large threads: summed parse time grows from 27.8 s (p=1) to 305.1 s (p=12); likely mostly threads waiting for the GIL.
+
+**p is not the same resource count in both variants**
+
+- Hybrid uses p fetch threads AND p parse processes. This is why E > 1 (large p=1: 1.55, p=2: 1.45, p=4: 1.12); it is not true superlinear speedup.
+- Divided by 2p instead, large hybrid efficiency is 0.77, 0.72, 0.56, 0.40 for p=1, 2, 4, 8.
+
+**Where efficiency drops**
+
+- Threads, large: 0.77 (p=2), 0.47 (p=4), 0.22 (p=8), 0.14 (p=12). T(p) gets worse after p=4: 34.8 s to 39.7 s at p=12.
+- Hybrid, large: 1.12 (p=4), 0.80 (p=8), 0.48 (p=12). T(p) stops improving after p=8.
+- Hybrid, large: summed parse time rises from 27.4 s (p=1) to 72.4 s (p=12); likely contention for 10 physical cores.
+
+**Karp-Flatt e(p), p=2 to p=12**
+
+| size | threads | hybrid-process |
+|---|---|---|
+| small | 0.33 to 0.44 | 0.48 to 0.77 |
+| medium | 0.36 to 0.56 | -0.18 to 0.22 |
+| large | 0.29 to 0.57 | -0.31 to 0.10 |
+
+- e rises with p overall, so overhead grows with p; it is not a fixed serial fraction.
+- Negative hybrid values come from counting p instead of 2p; they do not mean a negative serial part.
+- Hybrid e falls as input grows: start-up cost is spread over more work.
+
+**Oddities**
+
+- Large hybrid p=10: 9.1 to 13.1 s (CV 0.19); p=12: 9.0 to 13.7 s (CV 0.18). The p=8/10/12 means differ by less than these spreads, so "p=8 is best" is weak.
+- Medium threads: rep 1 is the slowest at every p >= 2 (p=4: 17.5 s, then 11.7 to 12.4 s). Cause unknown; all reps kept.
+- Serial is stable (CV at most 0.006), so the spread is in the parallel runs.
+- The Amdahl fit is poor for large hybrid: f=0.022 predicts 9.68x at p=12, measured 5.80x. The model has no overhead term and forces S(1)=1.
+- The test server runs on the same laptop and competes for the same cores.

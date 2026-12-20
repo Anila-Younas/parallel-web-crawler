@@ -46,3 +46,14 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 - Output: results/intrapage/raw.csv, summary.csv, intrapage_crossover.png. 220 runs, 0 equality failures.
 - Measured: split slower than whole at 2 and 4 KB (speedup 0.81–0.91); faster from 8 KB (1.14–1.23); k=4 ≈ 1.7–1.8× and k=8 up to 2.07× for 64 KB–2 MB.
 - Note: the 4 MB whole-page mean was 6.93 s in a first run and 4.65 s in this run (same code); variance between runs on this laptop is large.
+
+## 2026-12-20 — A3 crawl matrix (complete, replaces the partial 2026-12-16 run)
+- Commands (run on AC power):
+  1. `py -3.14 -m experiments.run_matrix --overwrite --sizes small medium --variants seq threads threads-streaming hybrid-process --workers 1 2 4 8 10 12 --reps 5`
+  2. `py -3.14 -m experiments.run_matrix --resume --sizes large --variants seq threads hybrid-process --workers 1 2 4 8 10 12 --reps 5`
+- First run started 09:01:55Z, last run started 10:05:36Z. `results/run_meta.json` and `system_info.json` describe command 2 only (each invocation rewrites them).
+- Completed: small 95/95, medium 95/95, large 65/65 = 255 runs; every run verified (195 PASS-exact, 60 PASS-set; PASS-set is the streaming variant). `threads-streaming` was not run on large, to save time.
+- Code: commit 89d9c76. Rows say `+dirty` because the work tree had an untracked docs file and the results files being rewritten; crawler code was unmodified.
+- `--summarize-only` reproduced summary.csv exactly; `py -3.14 -m experiments.plots` wrote 15 plots to results/plots/.
+- `py -3.14 verify.py`: 13/13 cases passed. `py -3.14 -m pytest -q`: 170 passed, 1 skipped.
+- The 2026-12-16 rows remain in git history (commit 779cebc) and are not mixed into this data.
