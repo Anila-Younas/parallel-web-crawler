@@ -425,3 +425,45 @@ py -3.14 -m hpc.mpirun -n 4 hpc.mpi_deadlock --order unsafe --synchronous   # de
 py -3.14 -m experiments.lab_bench
 py -3.14 -m pytest -q tests/test_hpc.py
 ```
+
+## Final Project (steps 1-8, 10)
+
+Install (core plus the dashboard; Playwright is optional):
+
+```bash
+pip install -r requirements.txt -r requirements-dashboard.txt
+pip install -r requirements-render.txt && playwright install chromium   # optional, browser rendering
+```
+
+Reproduce every result (long, run on mains power), or pick steps, or just print the commands:
+
+```bash
+py -3.14 scripts/reproduce_all.py
+py -3.14 scripts/reproduce_all.py --only 3 7a
+py -3.14 scripts/reproduce_all.py --list
+```
+
+| step | what | output |
+|---|---|---|
+| 1 | cold vs warm parse pool | `results/pool_start/` |
+| 2 | per-page router: fixed vs static vs adaptive (`--route`) | `results/router/` |
+| 3 | backpressure: queue size x fetch/parse mix | `results/backpressure/` |
+| 4 | lxml vs html.parser agreement, GIL comparison | `results/parsers/`, `results/gil/` |
+| 5 | intra-page split by page structure | `results/intrapage_structure/` |
+| 6 | dynamic content: plain vs embedded JSON vs browser | `results/dynamic/` |
+| 7 | PageRank / TF-IDF / MinHash scaling, PageRank on the crawled graph | `results/analytics_final/`, `results/pagerank_crawl/` |
+| 8 | dashboard streaming overhead | `results/dashboard_overhead/` |
+
+Router on the command line (needs a parse pool):
+
+```bash
+py -3.14 -m crawler.parallel sample_urls.txt --parse-mode process --parse-workers 4 --route adaptive
+```
+
+### Dashboard
+
+```bash
+py -3.14 -m dashboard.app        # open http://127.0.0.1:8000
+```
+
+Launch a crawl of a local synthetic site (tiny/small/medium), watch it live (per-worker timeline, pages per route, pages finished over time, politeness delays), browse any `results/*/summary.csv`, and filter the pages of the last crawl. Chart.js loads from a CDN; there is no build step. Everything runs offline on 127.0.0.1.

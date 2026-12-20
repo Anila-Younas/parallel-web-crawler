@@ -190,3 +190,81 @@ Local site with five page types, each holding 20 items once fully loaded (`exper
 | infinite scroll (5 of 20 in HTML) | 0.25 | 0.25 | not measured |
 
 Plain and embedded both cost about 10-20 ms per page here. Reading JSON state rescues the text of React-style pages for free, but AJAX, delayed and scroll content need a browser. That is why the router sends only pages that look like an empty app shell to `render`, and everything else stays on the cheap path. CPU times are at Windows timer resolution (about 15.6 ms), so they are only rough. The browser column needs Playwright, which is not installed on this laptop.
+
+## Step 7: corpus analytics scaling
+
+`results/analytics_final/` (small and medium, p = 1, 2, 4, 8, 3 reps, every parallel result verified against serial). Speedup at p = 8 over the serial version, best variant:
+
+| suite | small | medium | serial medium |
+|---|---|---|---|
+| PageRank (nnz partition) | 1.97 | 2.30 | 2.13 s, 27 iterations |
+| PageRank (row partition) | 1.55 | 1.77 | |
+| MinHash (dynamic / cyclic) | 1.88 | 1.69 | 9.0 s |
+| TF-IDF (static) | 0.99 | 0.93 | 4.98 s |
+
+PageRank medium, mean seconds per run (27 iterations): nnz p=8 compute 0.64, coordinator 0.14, sync 0.29; rows p=8 compute 0.53, sync 0.68. Splitting by non-zeros balances the work, so workers wait less at the per-iteration barrier, and nnz beats rows. TF-IDF does not beat serial at this size: the map stage speeds up, but the document-frequency reduction (stage 2) stays at 2.4-3.9 s, about as long as the whole serial run. Its Karp-Flatt value stays above 1, which means the parallel overhead grows with p.
+
+PageRank on the graph the crawler really collected (`results/pagerank_crawl/`, medium site): 235 pages and 1,580 links. Serial takes 0.5 ms; parallel takes 4-21 ms (S = 0.03-0.12), and nearly all of that is synchronization. A crawl-sized graph is far too small to parallelize; the parallel version only pays off on the 200k-800k node synthetic graphs.
+
+## Step 8: dashboard
+
+`dashboard/app.py` (FastAPI) plus one HTML page (Chart.js and vis-network from a CDN). The crawl runs in one background thread. Crawler threads call `EventBridge.publish`, which only does `put_nowait` into one bounded `queue.Queue` per browser tab. A full queue drops the event (counted in `dropped`) instead of blocking a crawler thread. The SSE handler drains its own queue. The finished results list is swapped in once under `_lock`. Official benchmarks never run with the dashboard; its cost is measured separately in `experiments/dashboard_overhead.py`: small site, 8 workers, 3 reps, 2.198 s with streaming off vs 2.210 s on (+0.5%, within noise; `results/dashboard_overhead/`).
+
+## Ideas taken from each Assignment 2 system
+
+| system | idea | where |
+|---|---|---|
+| Mercator | URL as independent task; host-split streaming frontier with per-host queues | `crawler/frontier.py` |
+| Apache Nutch | level-by-level (batch) generate/fetch/update cycle | level-BFS mode, `--frontier level` |
+| StormCrawler | streaming pipeline with bounded queues between stages; status per URL | `crawler/pipeline.py`, `status`/`error` columns |
+| UbiCrawler | each host has exactly one owner, so politeness needs no cross-worker agreement | one back queue per host in `MercatorFrontier`, owned by the coordinator (no hash partitioning across machines, since MPI was skipped) |
+| Scrapy Cluster | per-host politeness and adaptive throttling; retries recorded in output | `crawler/autothrottle.py`, `--retries` |
+
+A2 idea 6 (no Kafka/Redis/cluster at this scale) is kept: everything is one machine, threads plus processes. MPI was skipped.
+
+## Design changes since Assignment 1 and why
+
+- A1: one ThreadPoolExecutor fetched and parsed each URL. Parsing holds the GIL, so threads did not scale for CPU work (step 4 table). Now fetch threads feed a bounded queue into a process pool.
+- The process pool can be started before the timed crawl (step 1), because start-up cost alone took most of the gain on a small crawl.
+- A single fixed path for all pages became a per-page router (step 2): small pages stay inline, big ones go to the pool, very big splittable ones are split, app shells go to the browser.
+- Level BFS gained a streaming (Mercator-style) frontier, so a slow page no longer stalls a whole level at the barrier.
+- Output writing, `visited` and the frontier stayed in the coordinator, as in A1.
+
+## CCP mapping
+
+- Conflicting requirements: speed vs politeness (per-host delay, AutoThrottle); throughput vs memory (queue size, step 3; process count sets RSS); completeness vs cost on dynamic pages (step 6); correctness vs splitting (only safe cut points, step 5).
+- Depth of analysis: speedup, efficiency, Karp-Flatt and Amdahl fits; compute vs sync time per PageRank iteration; blocked time on the queue; utilization and imbalance per run.
+- Interdependence: fetch rate, queue size, parse pool size and page mix interact (8x2 vs 8x8 in step 3); the router depends on step 5 measurements for its thresholds.
+- Uncommon issues: GIL makes threaded parsing slower than sequential with lxml; pool start-up cost; pages with no safe cut point; JS-only content; noisy laptop timings (mains vs battery).
+
+## Course concept per part
+
+| part | concept |
+|---|---|
+| ThreadPoolExecutor fetchers | task parallelism, I/O overlap |
+| bounded queue fetch -> parse | producer-consumer, backpressure, pipelining |
+| level BFS | bulk-synchronous rounds with a barrier |
+| streaming frontier, per-host semaphores | dynamic scheduling, mutual exclusion |
+| process parse pool | data parallelism across processes, IPC cost, GIL |
+| intra-page split | divide and conquer, domain decomposition |
+| PageRank on shared memory | iterative data parallelism, barrier per iteration, reduction |
+| TF-IDF document frequency | map-reduce, reduction |
+| MinHash/LSH dedup | embarrassingly parallel signatures, then grouping |
+| metrics | Amdahl, Karp-Flatt, efficiency, load imbalance |
+
+## Why there are no races or deadlocks
+
+- Ownership: only the coordinator thread touches `visited`, the frontier and every output file. Workers get inputs and return immutable `CrawlResult`s through futures.
+- Shared counters (route counts, blocked time, queue depth) are updated only under `_stats_lock`; the event emitter copies its subscriber list under its lock and calls callbacks outside it.
+- Queues are bounded. Fetch threads `put(timeout=...)` in a loop that re-checks the stop flag, so a dead consumer cannot hang them forever. The dashboard bridge never blocks (`put_nowait`).
+- `HostRateLimiter` reserves the next time slot for a host under one short lock and sleeps outside it, so no thread sleeps while holding a lock, and there is only one lock (no lock-ordering cycle). Parse-pool slots are released in `finally`.
+- Every worker error is set on the page's future (`set_exception`), so the coordinator never waits on a future that will never finish (the step 2 hang was exactly this bug, now fixed and covered by tests).
+- Parallel results are checked against the sequential crawl on every benchmark run (`verified` column).
+
+## Known limitations
+
+- Timings are from one laptop with the GIL build only; free-threaded 3.14t, GPU and MPI were not measured.
+- All experiments use local synthetic sites, so network latency and real messy HTML are not represented (parser agreement covers well-formed HTML only).
+- Browser rendering was not measured because Playwright is not installed.
+- 3 repetitions for steps 3-8; small differences (under about 5%) are within noise.
+- Windows CPU times have about 15.6 ms resolution.
