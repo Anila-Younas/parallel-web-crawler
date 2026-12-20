@@ -1,0 +1,7 @@
+size,workers,streaming,rep,wall_s,pages,events
+small,8,False,0,2.2547,45,0
+small,8,True,0,2.3232,45,95
+small,8,True,1,2.2179,45,95
+small,8,False,1,2.0945,45,0
+small,8,False,2,2.2447,45,0
+small,8,True,2,2.089,45,95
