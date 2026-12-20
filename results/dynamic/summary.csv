@@ -1,0 +1,11 @@
+page_type,method,n,completeness,mean_wall_s,mean_cpu_s,max_rss_mb
+static,plain,3,1.0,0.0205,0.0104,46.4
+static,embedded,3,1.0,0.0143,0.0156,46.4
+react,plain,3,0.0,0.0083,0.0156,46.4
+react,embedded,3,0.5,0.0144,0.026,46.4
+ajax,plain,3,0.0,0.0193,0.0156,46.4
+ajax,embedded,3,0.0,0.0139,0.0208,46.4
+delayed,plain,3,0.0,0.0131,0.0104,46.4
+delayed,embedded,3,0.0,0.0151,0.0104,46.4
+scroll,plain,3,0.25,0.0197,0.0052,46.4
+scroll,embedded,3,0.25,0.0212,0.0052,46.4

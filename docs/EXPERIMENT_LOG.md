@@ -91,3 +91,7 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 ## 2026-12-21 Step 5: intra-page split by page structure
 
 `py -3.14 -m experiments.intrapage_structure --sizes-kb 128 512 2048 --chunks 4 --reps 3` -> `results/intrapage_structure/` (every split result equal to the whole-page parse).
+
+## 2026-12-21 Step 6: dynamic content
+
+`py -3.14 -m experiments.dynamic_site --reps 3` -> `results/dynamic/`. Render column not measured: Playwright is not installed (`pip install -r requirements-render.txt` then `playwright install chromium`, about 150 MB, then rerun the same command).

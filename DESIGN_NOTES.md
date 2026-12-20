@@ -176,3 +176,17 @@ One large page cut at safe points and parsed in 4 chunks vs parsed whole (3 reps
 | table (one big table) | 1 | 0.97 | 0.96 | 0.94 |
 
 A page that is one table has no safe cut, so it stays one chunk and only pays the check (about 5% slower). Small pages lose to the fixed cost of the pool. This is why the router only splits pages of at least 1 MB that have at least 8 safe cuts (`DEFAULT_SPLIT_MIN_BYTES`, `DEFAULT_SPLIT_MIN_CUTS`); everything else goes to the normal pool.
+
+## Step 6: dynamic content
+
+Local site with five page types, each holding 20 items once fully loaded (`experiments/dynamic_site.py`). Completeness = share of item names in the text plus item links found (3 reps, `results/dynamic/summary.csv`):
+
+| page type | plain HTML | + embedded JSON | browser render |
+|---|---|---|---|
+| static | 1.00 | 1.00 | not measured |
+| react (state in `window.__INITIAL_STATE__`) | 0.00 | 0.50 (names, no links) | not measured |
+| ajax (loaded from /api/items) | 0.00 | 0.00 | not measured |
+| delayed (setTimeout 1.5 s) | 0.00 | 0.00 | not measured |
+| infinite scroll (5 of 20 in HTML) | 0.25 | 0.25 | not measured |
+
+Plain and embedded both cost about 10-20 ms per page here. Reading JSON state rescues the text of React-style pages for free, but AJAX, delayed and scroll content need a browser. That is why the router sends only pages that look like an empty app shell to `render`, and everything else stays on the cheap path. CPU times are at Windows timer resolution (about 15.6 ms), so they are only rough. The browser column needs Playwright, which is not installed on this laptop.
