@@ -560,6 +560,8 @@ def crawl_entries_parallel(
         "pool_startup_ms": round(pipeline.pool_startup_ms, 3) if pipeline else 0.0,
         "pool_prestarted": pipeline.pool_prestarted if pipeline else False,
         "route_counts": pipeline.stats()["route_counts"] if pipeline else {},
+        "put_blocked_ms": pipeline.stats()["put_blocked_ms"] if pipeline else 0.0,
+        "max_queue_depth": pipeline.stats()["max_queue_depth"] if pipeline else 0,
         "fallback_parsed": pipeline.stats()["fallback_parsed"] if pipeline else 0,
         "pool_broken": pipeline.stats()["pool_broken"] if pipeline else None,
         "split_pages": pipeline.stats()["split_pages"] if pipeline else 0,

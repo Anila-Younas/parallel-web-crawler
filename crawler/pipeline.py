@@ -223,6 +223,8 @@ class ParsePipeline:
         # and its start-up time is part of the crawl ("cold" start).
         self.router = router if router is not None and router.mode != "off" else None
         self._route_counts: dict[str, int] = {}
+        self._put_blocked_ms = 0.0  # total time fetch threads waited on a full queue
+        self._max_queue_depth = 0
         self.pool_prestarted = parse_pool is not None
         self._fetch_pool = ThreadPoolExecutor(max_workers=fetch_workers, thread_name_prefix="fetch")
         if parse_pool is not None:
@@ -286,6 +288,8 @@ class ParsePipeline:
                 "pool_startup_ms": round(self.pool_startup_ms, 3),
                 "pool_prestarted": self.pool_prestarted,
                 "route_counts": dict(self._route_counts),
+                "put_blocked_ms": round(self._put_blocked_ms, 3),
+                "max_queue_depth": self._max_queue_depth,
                 "split_pages": self._split_pages,
                 "split_chunks": self._split_chunks,
                 "split_scan_ms": round(self._split_scan_ms, 3),
@@ -327,12 +331,17 @@ class ParsePipeline:
             if item.route in ("inline", "render"):
                 self._parse_inline(item, 0.0, count_fallback=False, worker_prefix="routed")
                 return
+        t_put = time.perf_counter()
         while True:
             if self._stop.is_set():
                 outer.set_exception(CancelledError("pipeline closed before parse"))
                 return
             try:
                 self._queue.put(item, timeout=_POLL_S)  # blocks when full: backpressure
+                blocked_ms = (time.perf_counter() - t_put) * 1000.0
+                with self._stats_lock:
+                    self._put_blocked_ms += blocked_ms
+                    self._max_queue_depth = max(self._max_queue_depth, self._queue.qsize())
                 return
             except queue.Full:
                 continue

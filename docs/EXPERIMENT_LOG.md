@@ -76,3 +76,9 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 - `py -3.14 -m experiments.run_matrix --sizes small --variants seq hybrid-process hybrid-static hybrid-adaptive --workers 1 2 4 8 10 12 --reps 5 --out results/router` (commit 619afc6, mains power).
 - 95 rows, all PASS-exact. Serial mean 5.02 s (4.38 s in the step-1 run earlier the same day: the machine was slower in this run, so compare variants only within this folder).
 - All variants start the pool inside the timed region (cold).
+
+## 2026-12-21 Step 3: backpressure (queue size x fetch/parse mix)
+
+`py -3.14 -m experiments.backpressure --size medium --queues 1 4 32 100000 --mixes 8x2 8x8 --reps 3` -> `results/backpressure/` (24 runs, all verified exact).
+8x2 (parse-bound): queue 1 -> 9.20 s, 38.3 s fetch-blocked, 503 MB; unbounded -> 8.35 s, 79 items queued, 532 MB.
+8x8 (balanced): 6.54-7.06 s at every queue size; the queue never goes past 17 items.

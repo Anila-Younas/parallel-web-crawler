@@ -135,3 +135,17 @@ Fixed = every page to the process pool (`hybrid-process`); static = one 32 KB th
 - Adaptive does not win overall: it is best at p >= 8 but worst at p = 4. Its gain at high p is likely from fewer pages queued for a cold, oversubscribed pool. Not supported on this input: "adaptive beats fixed at every p".
 - Utilization/imbalance are of the fetch threads (inline parsing counts as fetch-thread busy time). Peak RSS is about the same for all three; it is dominated by the p spawned processes.
 - Synchronization: routing runs in the fetch thread on that page's bytes only (pure function); route counts are under the existing stats lock. A routing error is set on the page's Future so the coordinator never waits forever.
+
+## Step 3: backpressure
+
+The fetch -> parse queue is a bounded `queue.Queue`. Fetch threads `put()` and block when it is full; the time spent blocked and the deepest queue seen are recorded under the stats lock (`put_blocked_ms`, `max_queue_depth`). Medium site, 3 reps, `results/backpressure/summary.csv`:
+
+| fetch x parse | queue | wall s | blocked s | max depth | peak RSS MB |
+|---|---|---|---|---|---|
+| 8x2 | 1 | 9.20 | 38.3 | 1 | 503 |
+| 8x2 | 32 | 8.41 | 13.4 | 32 | 525 |
+| 8x2 | unbounded | 8.35 | 0.0 | 79 | 532 |
+| 8x8 | 1 | 6.56 | 1.6 | 1 | 964 |
+| 8x8 | unbounded | 6.60 | 0.0 | 17 | 948 |
+
+When parsing is the bottleneck (8x2), a small queue makes fetch threads wait and costs about 10% wall time; a big queue removes the wait but holds more pages in memory. With enough parsers (8x8) the queue size makes no measurable difference. Memory is set mainly by the number of parse processes, not by the queue.

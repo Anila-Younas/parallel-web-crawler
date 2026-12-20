@@ -282,3 +282,15 @@ def test_prestarted_pool_validation() -> None:
             _par(entries, parse_mode="thread", parse_workers=3, parse_pool=pool)
     finally:
         pool.shutdown(wait=True)
+
+
+def test_backpressure_sweep_tiny(tmp_path: Path) -> None:
+    from experiments.backpressure import main as bp_main
+
+    assert bp_main(["--size", "tiny", "--queues", "1", "1000", "--mixes", "3x1", "--reps", "1", "--out", str(tmp_path)]) == 0
+    import csv as _csv
+
+    rows = list(_csv.DictReader((tmp_path / "raw.csv").open(encoding="utf-8")))
+    assert len(rows) == 2 and all(r["verified"] == "PASS-exact" for r in rows)
+    q1 = next(r for r in rows if r["queue_size"] == "1")
+    assert int(q1["max_queue_depth"]) <= 1 and float(q1["put_blocked_s"]) >= 0
