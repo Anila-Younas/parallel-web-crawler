@@ -71,3 +71,8 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 - Output: results/pool_start/raw_runs.csv (65 rows, all PASS-exact), summary.csv, system_info.json, run_meta.json, plots/.
 - `hybrid-process` = pool started inside the timed region (cold); `hybrid-process-warm` = pool started and warmed just before the timer (start-up in `pool_prestart_s`, not in `wall_s`).
 - Medium and large not run yet: `--sizes medium large --resume` into the same folder.
+
+## 2026-12-21 — Step 2: fixed vs static vs adaptive routing (small)
+- `py -3.14 -m experiments.run_matrix --sizes small --variants seq hybrid-process hybrid-static hybrid-adaptive --workers 1 2 4 8 10 12 --reps 5 --out results/router` (commit 619afc6, mains power).
+- 95 rows, all PASS-exact. Serial mean 5.02 s (4.38 s in the step-1 run earlier the same day: the machine was slower in this run, so compare variants only within this folder).
+- All variants start the pool inside the timed region (cold).

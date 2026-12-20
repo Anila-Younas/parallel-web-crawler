@@ -120,3 +120,18 @@ Numbers: `results/pool_start/summary.csv` and `raw_runs.csv`, means of 5 runs, m
 - Warm saves a little more than the measured start-up at high p (p=12: 1.38 s saved vs 1.09 s start-up). Likely cause: freshly spawned processes are still slow for their first jobs (caches, page faults); not measured separately.
 - Warm at p=8-12 (2.04-2.09 s) is about the same as threads on the A3 small run (2.07 s at p=8, different day), so with start-up removed the process route no longer loses on small inputs.
 - Synchronization: unchanged. A pre-started pool is owned by the caller (`start_parse_pool`); the pipeline only submits to it and never shuts it down. One crawl at a time per pool; a pool that broke during a crawl must not be reused.
+
+## Step 2: per-page router (2026-12-21, small input, results/router)
+Fixed = every page to the process pool (`hybrid-process`); static = one 32 KB threshold; adaptive = `crawler/router.py`. Means of 5 runs, T_seq = 5.02 s.
+
+| p | fixed S | static S | adaptive S | adaptive util / imbalance | peak RSS fixed / adaptive (MB) |
+|---|---|---|---|---|---|
+| 2 | 1.38 | 1.31 | 1.33 | 0.79 / 1.21 | 317 / 319 |
+| 4 | 1.46 | 1.42 | 1.35 | 0.39 / 1.75 | 438 / 411 |
+| 8 | 1.29 | 1.35 | 1.38 | 0.22 / 2.01 | 655 / 649 |
+| 12 | 1.11 | 1.22 | 1.31 | 0.15 / 2.31 | 882 / 876 |
+
+- Routes (45 pages): static inline 32 / pool 7; adaptive inline 31 / pool 5 / split 2 / render 1.
+- Adaptive does not win overall: it is best at p >= 8 but worst at p = 4. Its gain at high p is likely from fewer pages queued for a cold, oversubscribed pool. Not supported on this input: "adaptive beats fixed at every p".
+- Utilization/imbalance are of the fetch threads (inline parsing counts as fetch-thread busy time). Peak RSS is about the same for all three; it is dominated by the p spawned processes.
+- Synchronization: routing runs in the fetch thread on that page's bytes only (pure function); route counts are under the existing stats lock. A routing error is set on the page's Future so the coordinator never waits forever.
