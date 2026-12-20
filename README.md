@@ -249,6 +249,18 @@ pool start-up cost is reported in the `parse_pool_ready` event and in the benchm
 `pool_startup_s` column. If a parse worker process dies, the run emits `parse_pool_failed`,
 re-parses affected pages inline, and still completes with identical output.
 
+**Cold vs warm pool start.** `hybrid-process` starts its pool inside the timed region
+("cold", the honest end-to-end number, start-up also in `pool_startup_s`).
+`hybrid-process-warm` starts and warms the pool just *before* the timer and passes it in
+(`crawl_entries_parallel(..., parse_pool=pool)` with a pool from
+`crawler.pipeline.start_parse_pool`); its start-up is recorded in `pool_prestart_s` and is not
+part of `wall_s`. The caller owns such a pool and shuts it down.
+
+```powershell
+py -3.14 -m experiments.run_matrix --sizes small --variants seq hybrid-process hybrid-process-warm `
+    --workers 1 2 4 8 10 12 --reps 5 --out results/pool_start
+```
+
 ### Free-threaded CPython 3.14 (no GIL)
 
 From the official docs — [Using Python on Windows](https://docs.python.org/3.14/using/windows.html)

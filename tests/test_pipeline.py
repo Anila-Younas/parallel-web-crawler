@@ -231,3 +231,54 @@ def test_parser_backend_selection() -> None:
 
     if getattr(sys, "_is_gil_enabled", lambda: True)():
         assert lxml_keeps_gil_disabled() is False
+
+
+# -- pre-started ("warm") parse pool ------------------------------------------------
+
+
+@pytest.mark.parametrize("parse_mode", ["thread", "process"])
+def test_prestarted_pool_matches_serial_and_is_not_shut_down(tiny_site: SyntheticSite, parse_mode: str) -> None:
+    kw = crawl_kwargs_for(tiny_site.spec)
+    entries = _entries(tiny_site)
+    reference = crawl_entries_sequential(entries, frontier_mode="level", **kw)
+    pool, startup_ms = pipeline_mod.start_parse_pool(parse_mode, 2)
+    try:
+        assert startup_ms > 0
+        for _ in range(2):  # the same caller-owned pool serves two crawls in a row
+            stats: dict[str, Any] = {}
+            emitter = EventEmitter(max_history=10_000)
+            res = _par(entries, max_workers=3, parse_mode=parse_mode, parse_workers=2,
+                       parse_pool=pool, run_stats=stats, on_event=emitter, **kw)
+            assert compare_results(reference, res, level=EXACT) == []
+            assert stats["pool_prestarted"] is True and stats["pool_startup_ms"] == 0.0
+            assert stats["fallback_parsed"] == 0
+            ready = [e for e in emitter.history() if e["type"] == "parse_pool_ready"]
+            assert len(ready) == 1 and ready[0]["prestarted"] is True
+        assert pool.submit(pipeline_mod.warm_parse_worker).result(timeout=60) > 0  # still usable
+    finally:
+        pool.shutdown(wait=True)
+
+
+def test_cold_pool_reports_startup_and_is_owned_by_pipeline(tiny_site: SyntheticSite) -> None:
+    stats: dict[str, Any] = {}
+    _par(_entries(tiny_site), max_workers=2, parse_mode="thread", parse_workers=2,
+         run_stats=stats, **crawl_kwargs_for(tiny_site.spec))
+    assert stats["pool_prestarted"] is False and stats["pool_startup_ms"] > 0
+
+
+def test_prestarted_pool_validation() -> None:
+    with pytest.raises(ValueError):
+        pipeline_mod.start_parse_pool("inline", 2)
+    with pytest.raises(ValueError):
+        pipeline_mod.start_parse_pool("thread", 0)
+    pool, _ = pipeline_mod.start_parse_pool("thread", 2)
+    try:
+        entries = [UrlEntry(1, "http://127.0.0.1:9/")]
+        with pytest.raises(ValueError, match="needs parse_mode"):
+            _par(entries, parse_mode="inline", parse_pool=pool)
+        with pytest.raises(ValueError, match="expected process with 2"):
+            _par(entries, parse_mode="process", parse_workers=2, parse_pool=pool)
+        with pytest.raises(ValueError, match="expected thread with 3"):
+            _par(entries, parse_mode="thread", parse_workers=3, parse_pool=pool)
+    finally:
+        pool.shutdown(wait=True)

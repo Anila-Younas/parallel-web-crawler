@@ -13,6 +13,13 @@ Stage model (``--parse-mode``):
              own GIL; the price is pickling raw bytes in and the extracted
              record out (IPC).
 
+Pool start-up ("cold" vs "warm"): by default the pipeline starts and warms its
+own parse pool, so start-up is part of the crawl and is reported as
+``pool_startup_ms``. A caller can instead start one with ``start_parse_pool``
+and pass it as ``parse_pool=``; the pipeline then uses it without starting or
+stopping it, and the caller shuts it down. Only one crawl may use such a pool
+at a time, and a pool that broke during a crawl must not be reused.
+
 Ownership and synchronization (who touches what):
 
 * Fetcher threads own only their thread-local requests.Session. They put an
@@ -46,7 +53,7 @@ import os
 import queue
 import threading
 import time
-from concurrent.futures import CancelledError, Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
@@ -110,6 +117,38 @@ def warm_parse_worker(_: int = 0) -> int:
     return os.getpid()
 
 
+def start_parse_pool(parse_mode: str, parse_workers: int) -> tuple[Executor, float]:
+    """Create a parse pool and warm every worker; return (pool, start-up ms).
+
+    The caller owns the returned pool and must shut it down. Passing it to
+    ``ParsePipeline(parse_pool=...)`` lets a benchmark start the pool before its
+    timed region ("warm" start); the pipeline then neither starts nor stops it.
+    """
+    if parse_mode not in ("thread", "process"):
+        raise ValueError(f"parse pool needs parse_mode thread|process, got {parse_mode!r}")
+    if parse_workers < 1:
+        raise ValueError("parse_workers must be >= 1")
+    t0 = time.perf_counter()
+    pool: Executor
+    if parse_mode == "process":
+        pool = ProcessPoolExecutor(max_workers=parse_workers, mp_context=multiprocessing.get_context("spawn"))
+    else:
+        pool = ThreadPoolExecutor(max_workers=parse_workers, thread_name_prefix="parse")
+    try:
+        warm = [pool.submit(warm_parse_worker, i) for i in range(parse_workers)]
+        for f in warm:
+            f.result()
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    return pool, (time.perf_counter() - t0) * 1000.0
+
+
+def _pool_kind_and_size(pool: Executor) -> tuple[str, int]:
+    kind = "process" if isinstance(pool, ProcessPoolExecutor) else "thread"
+    return kind, int(getattr(pool, "_max_workers", 0))
+
+
 @dataclass
 class _Item:
     fetched: FetchedPage
@@ -134,6 +173,7 @@ class ParsePipeline:
         run_start_perf: float | None = None,
         split_min_bytes: int = 0,
         split_max_chunks: int | None = None,
+        parse_pool: Executor | None = None,
     ) -> None:
         if split_min_bytes < 0:
             raise ValueError("split_min_bytes must be >= 0 (0 disables intra-page splitting)")
@@ -143,6 +183,13 @@ class ParsePipeline:
             raise ValueError("parse_workers must be >= 1")
         if queue_size < 1:
             raise ValueError("parse queue size must be >= 1")
+        if parse_pool is not None:
+            kind, size = _pool_kind_and_size(parse_pool)
+            if kind != parse_mode or size != parse_workers:
+                raise ValueError(
+                    f"parse_pool is a {kind} pool with {size} workers; "
+                    f"expected {parse_mode} with {parse_workers}"
+                )
         self.parse_mode = parse_mode
         self.parse_workers = parse_workers
         self.queue_size = queue_size
@@ -168,30 +215,27 @@ class ParsePipeline:
         self._split_chunks = 0
         self._split_scan_ms = 0.0
 
+        # A pool passed in is owned by the caller: started (and warmed) before us,
+        # and shut down by the caller. Otherwise the pipeline starts and owns it,
+        # and its start-up time is part of the crawl ("cold" start).
+        self.pool_prestarted = parse_pool is not None
         self._fetch_pool = ThreadPoolExecutor(max_workers=fetch_workers, thread_name_prefix="fetch")
-        t0 = time.perf_counter()
-        if parse_mode == "process":
-            self._parse_pool: ProcessPoolExecutor | ThreadPoolExecutor = ProcessPoolExecutor(
-                max_workers=parse_workers,
-                mp_context=multiprocessing.get_context("spawn"),
-            )
+        if parse_pool is not None:
+            self._parse_pool: Executor = parse_pool
         else:
-            self._parse_pool = ThreadPoolExecutor(max_workers=parse_workers, thread_name_prefix="parse")
-        try:
-            warm = [self._parse_pool.submit(warm_parse_worker, i) for i in range(parse_workers)]
-            pids = {f.result() for f in warm}
-        except BaseException:
-            self._shutdown_pools(cancel=True)
-            raise
-        self.pool_startup_ms = (time.perf_counter() - t0) * 1000.0
+            try:
+                self._parse_pool, self.pool_startup_ms = start_parse_pool(parse_mode, parse_workers)
+            except BaseException:
+                self._fetch_pool.shutdown(wait=False, cancel_futures=True)
+                raise
         emit_event(
             on_event,
             "parse_pool_ready",
             run_start_perf=run_start_perf,
             parse_mode=parse_mode,
             parse_workers=parse_workers,
-            distinct_workers=len(pids),
             queue_size=queue_size,
+            prestarted=self.pool_prestarted,
             startup_ms=round(self.pool_startup_ms, 3),
         )
         self._dispatcher = threading.Thread(target=self._dispatch_loop, name="parse-dispatcher", daemon=True)
@@ -235,6 +279,7 @@ class ParsePipeline:
                 "fallback_parsed": self._fallback_parsed,
                 "pool_broken": self._broken,
                 "pool_startup_ms": round(self.pool_startup_ms, 3),
+                "pool_prestarted": self.pool_prestarted,
                 "split_pages": self._split_pages,
                 "split_chunks": self._split_chunks,
                 "split_scan_ms": round(self._split_scan_ms, 3),
@@ -473,4 +518,5 @@ class ParsePipeline:
 
     def _shutdown_pools(self, *, cancel: bool) -> None:
         self._fetch_pool.shutdown(wait=not cancel, cancel_futures=cancel)
-        self._parse_pool.shutdown(wait=not cancel, cancel_futures=cancel)
+        if not self.pool_prestarted:
+            self._parse_pool.shutdown(wait=not cancel, cancel_futures=cancel)

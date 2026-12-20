@@ -53,6 +53,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 from crawler.common import CrawlResult, UrlEntry, WorkerOversubscriptionWarning
 from crawler.parallel import crawl_entries_parallel
+from crawler.pipeline import start_parse_pool
 from crawler.sequential import crawl_entries_sequential
 from experiments.compare import EXACT, SET, compare_results, results_digest
 from experiments.synthetic_site import (
@@ -100,6 +101,7 @@ RAW_FIELDS: tuple[str, ...] = (
     "parse_mode",
     "parse_workers",
     "pool_startup_s",
+    "pool_prestart_s",
     "sum_queue_wait_s",
     "sum_ipc_s",
     "free_threaded_build",
@@ -135,6 +137,11 @@ SUMMARY_FIELDS: tuple[str, ...] = (
 RunFn = Callable[..., list[CrawlResult]]
 
 
+# Optional per-run setup, called OUTSIDE the timed region: (workers, stats) ->
+# (extra crawl kwargs, cleanup). Used to start a parse pool before timing.
+SetupFn = Callable[[int, dict[str, Any]], tuple[dict[str, Any], Callable[[], None]]]
+
+
 @dataclass(frozen=True)
 class Variant:
     name: str
@@ -142,6 +149,7 @@ class Variant:
     equivalence: str  # EXACT or SET, relative to the serial reference
     description: str
     run: RunFn
+    setup: SetupFn | None = None
 
 
 def _per_host_concurrency(workers: int, spec: SiteSpec) -> int:
@@ -198,6 +206,12 @@ def _hybrid(parse_mode: str) -> RunFn:
     return _run
 
 
+def _prestart_process_pool(workers: int, stats: dict[str, Any]) -> tuple[dict[str, Any], Callable[[], None]]:
+    pool, startup_ms = start_parse_pool("process", workers)
+    stats["pool_prestart_ms"] = startup_ms
+    return {"parse_pool": pool}, lambda: pool.shutdown(wait=True)
+
+
 VARIANTS: dict[str, Variant] = {
     "seq": Variant(
         "seq", False, EXACT, "true sequential crawler (one Session, level BFS)", _run_seq
@@ -230,6 +244,15 @@ VARIANTS: dict[str, Variant] = {
         "p fetch threads -> bounded queue -> one warm pool of p parse PROCESSES (level BFS; "
         "pool start-up inside the timed region, also reported as pool_startup_s)",
         _hybrid("process"),
+    ),
+    "hybrid-process-warm": Variant(
+        "hybrid-process-warm",
+        True,
+        EXACT,
+        "as hybrid-process, but the pool is started and warmed BEFORE the timed region "
+        "(start-up reported as pool_prestart_s, not included in wall_s)",
+        _hybrid("process"),
+        setup=_prestart_process_pool,
     ),
 }
 DEFAULT_VARIANTS: tuple[str, ...] = ("seq", "threads", "threads-streaming", "hybrid-process")
@@ -440,12 +463,20 @@ def _timed_run(
     spec: SiteSpec,
     stats: dict[str, Any] | None = None,
 ) -> tuple[float, list[CrawlResult]]:
-    gc.collect()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", WorkerOversubscriptionWarning)
-        t0 = time.perf_counter()
-        results = variant.run(entries, workers, kw, spec, stats if stats is not None else {})
-        t1 = time.perf_counter()
+    stats = stats if stats is not None else {}
+    cleanup: Callable[[], None] = lambda: None
+    if variant.setup is not None:  # outside the timed region
+        extra, cleanup = variant.setup(workers, stats)
+        kw = {**kw, **extra}
+    try:
+        gc.collect()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", WorkerOversubscriptionWarning)
+            t0 = time.perf_counter()
+            results = variant.run(entries, workers, kw, spec, stats)
+            t1 = time.perf_counter()
+    finally:
+        cleanup()
     return t1 - t0, results
 
 
@@ -577,6 +608,7 @@ def run_matrix(
                             "parse_mode": stats.get("parse_mode", "inline"),
                             "parse_workers": stats.get("parse_workers", p),
                             "pool_startup_s": stats.get("pool_startup_ms", 0.0) / 1000.0,
+                            "pool_prestart_s": stats.get("pool_prestart_ms", 0.0) / 1000.0,
                             "sum_queue_wait_s": stats.get("sum_queue_wait_ms", 0.0) / 1000.0,
                             "sum_ipc_s": stats.get("sum_ipc_ms", 0.0) / 1000.0,
                             "free_threaded_build": sysinfo["free_threaded_build"],

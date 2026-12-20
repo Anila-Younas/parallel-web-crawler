@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import warnings
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -125,6 +125,7 @@ def crawl_entries_parallel(
     parse_queue_size: int = DEFAULT_PARSE_QUEUE_SIZE,
     split_min_bytes: int = 0,
     split_max_chunks: int | None = None,
+    parse_pool: Executor | None = None,
     run_stats: dict[str, Any] | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
@@ -135,6 +136,8 @@ def crawl_entries_parallel(
     ``process`` (a separate parse pool of ``parse_workers`` fed through a
     bounded queue of ``parse_queue_size`` fetched pages). ``run_stats``, if
     given, is filled with per-run stage statistics (pool start-up, sums).
+    ``parse_pool`` is an optional pool from ``pipeline.start_parse_pool`` that the
+    caller started before the crawl and shuts down after it ("warm" start).
 
     Workers never write to CSV/JSONL/HTML or mutate shared visited/frontier state.
     Only the main thread collects results, updates visited, builds the next BFS
@@ -180,6 +183,8 @@ def crawl_entries_parallel(
             warnings.warn(oversub, WorkerOversubscriptionWarning, stacklevel=2)
     if parse_queue_size < 1:
         raise ValueError("parse_queue_size must be >= 1")
+    if parse_pool is not None and parse_mode == "inline":
+        raise ValueError("parse_pool needs parse_mode thread or process")
     if split_min_bytes < 0:
         raise ValueError("split_min_bytes must be >= 0")
     if split_min_bytes and parse_mode == "inline":
@@ -355,6 +360,7 @@ def crawl_entries_parallel(
                 run_start_perf=run_t0,
                 split_min_bytes=split_min_bytes,
                 split_max_chunks=split_max_chunks,
+                parse_pool=parse_pool,
             )
             stage_cm = pipeline
         with stage_cm as executor:
@@ -540,6 +546,7 @@ def crawl_entries_parallel(
         "parse_workers": parse_workers if parse_mode != "inline" else max_workers,
         "parse_queue_size": parse_queue_size if parse_mode != "inline" else 0,
         "pool_startup_ms": round(pipeline.pool_startup_ms, 3) if pipeline else 0.0,
+        "pool_prestarted": pipeline.pool_prestarted if pipeline else False,
         "fallback_parsed": pipeline.stats()["fallback_parsed"] if pipeline else 0,
         "pool_broken": pipeline.stats()["pool_broken"] if pipeline else None,
         "split_pages": pipeline.stats()["split_pages"] if pipeline else 0,

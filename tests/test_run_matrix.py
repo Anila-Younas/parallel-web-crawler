@@ -152,3 +152,18 @@ def test_raw_writer_upgrades_old_header_losslessly(tmp_path: Path) -> None:
 
 def test_matrix_requires_seq_baseline(tmp_path: Path) -> None:
     assert matrix_main(["--sizes", "tiny", "--variants", "threads", "--out", str(tmp_path)]) == 2
+
+
+def test_warm_variant_starts_pool_outside_timed_region(tmp_path: Path) -> None:
+    out = tmp_path / "warm"
+    argv = ["--sizes", "tiny", "--reps", "1", "--workers", "2", "--out", str(out),
+            "--variants", "seq", "hybrid-process", "hybrid-process-warm"]
+    assert matrix_main(argv) == 0
+    with (out / "raw_runs.csv").open(encoding="utf-8", newline="") as handle:
+        raw = {r["variant"]: r for r in csv.DictReader(handle)}
+    cold, warm = raw["hybrid-process"], raw["hybrid-process-warm"]
+    assert cold["verified"] == warm["verified"] == "PASS-exact"
+    # cold: start-up inside wall_s; warm: measured separately, before the timer
+    assert float(cold["pool_startup_s"]) > 0 and float(cold["pool_prestart_s"]) == 0
+    assert float(warm["pool_startup_s"]) == 0 and float(warm["pool_prestart_s"]) > 0
+    assert warm["parse_mode"] == "process"
