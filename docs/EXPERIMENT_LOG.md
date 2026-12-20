@@ -95,3 +95,11 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 ## 2026-12-21 Step 6: dynamic content
 
 `py -3.14 -m experiments.dynamic_site --reps 3` -> `results/dynamic/`. Render column not measured: Playwright is not installed (`pip install -r requirements-render.txt` then `playwright install chromium`, about 150 MB, then rerun the same command).
+
+## 2026-12-21 Step 7: analytics scaling and PageRank on the crawled graph
+
+`py -3.14 -m analytics.bench --sizes small medium --workers 1 2 4 8 --reps 3 --out results/analytics_final` (14 min, all verified) and `py -3.14 -m experiments.pagerank_crawl --size medium --workers 2 4 8 --reps 3` (235 pages, 1,580 links; all verified).
+
+## 2026-12-21 Step 8: dashboard streaming overhead
+
+`py -3.14 -m experiments.dashboard_overhead --size small --reps 3`: streaming off 2.198 s, on 2.210 s (+0.5%).
