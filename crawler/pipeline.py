@@ -67,6 +67,7 @@ from crawler.common import (
 )
 from crawler.events import EventCallback, EventEmitter, emit_event
 from crawler.common import assemble_page_data
+from crawler.router import RouterConfig, choose_route
 from crawler.intrapage import FragmentJob, FragmentOutput, decode_html, merge_parts, parse_fragment, split_html
 
 PARSE_MODES: tuple[str, ...] = ("inline", "thread", "process")
@@ -154,6 +155,7 @@ class _Item:
     fetched: FetchedPage
     outer: Future
     t_enqueued: float
+    route: str = ""
 
 
 class ParsePipeline:
@@ -174,6 +176,7 @@ class ParsePipeline:
         split_min_bytes: int = 0,
         split_max_chunks: int | None = None,
         parse_pool: Executor | None = None,
+        router: RouterConfig | None = None,
     ) -> None:
         if split_min_bytes < 0:
             raise ValueError("split_min_bytes must be >= 0 (0 disables intra-page splitting)")
@@ -218,6 +221,8 @@ class ParsePipeline:
         # A pool passed in is owned by the caller: started (and warmed) before us,
         # and shut down by the caller. Otherwise the pipeline starts and owns it,
         # and its start-up time is part of the crawl ("cold" start).
+        self.router = router if router is not None and router.mode != "off" else None
+        self._route_counts: dict[str, int] = {}
         self.pool_prestarted = parse_pool is not None
         self._fetch_pool = ThreadPoolExecutor(max_workers=fetch_workers, thread_name_prefix="fetch")
         if parse_pool is not None:
@@ -280,6 +285,7 @@ class ParsePipeline:
                 "pool_broken": self._broken,
                 "pool_startup_ms": round(self.pool_startup_ms, 3),
                 "pool_prestarted": self.pool_prestarted,
+                "route_counts": dict(self._route_counts),
                 "split_pages": self._split_pages,
                 "split_chunks": self._split_chunks,
                 "split_scan_ms": round(self._split_scan_ms, 3),
@@ -308,6 +314,19 @@ class ParsePipeline:
             outer.set_result(outcome)
             return
         item = _Item(fetched=outcome, outer=outer, t_enqueued=time.perf_counter())
+        if self.router is not None:
+            # Routing is a pure function of this page's bytes: no shared state.
+            # Any error must reach the coordinator's Future, or it would wait forever.
+            try:
+                item.route = choose_route(outcome.raw_bytes, outcome.mime_type, self.router)
+            except BaseException as exc:
+                outer.set_exception(exc)
+                return
+            with self._stats_lock:
+                self._route_counts[item.route] = self._route_counts.get(item.route, 0) + 1
+            if item.route in ("inline", "render"):
+                self._parse_inline(item, 0.0, count_fallback=False, worker_prefix="routed")
+                return
         while True:
             if self._stop.is_set():
                 outer.set_exception(CancelledError("pipeline closed before parse"))
@@ -334,9 +353,16 @@ class ParsePipeline:
                 self._slots.release()
                 self._parse_inline(item, queue_wait_ms)
                 continue
-            if self.split_min_bytes and len(item.fetched.raw_bytes) >= self.split_min_bytes:
+            if item.route == "split" or (
+                not item.route and self.split_min_bytes and len(item.fetched.raw_bytes) >= self.split_min_bytes
+            ):
                 if self._submit_split(item, queue_wait_ms):
+                    if not item.route:
+                        item.route = "split"
                     continue
+                item.route = "pool"  # no usable cut points: whole page
+            if not item.route:
+                item.route = "pool"
             job = ParseJob(raw_bytes=item.fetched.raw_bytes, base_url=item.fetched.final_url)
             t_submit = time.perf_counter()
             try:
@@ -453,7 +479,9 @@ class ParsePipeline:
             if not item.outer.done():
                 item.outer.set_exception(exc)
 
-    def _parse_inline(self, item: _Item, queue_wait_ms: float, count_fallback: bool = True) -> None:
+    def _parse_inline(
+        self, item: _Item, queue_wait_ms: float, count_fallback: bool = True, worker_prefix: str = "fallback"
+    ) -> None:
         try:
             t0 = time.perf_counter()
             extracted = extract_full_page_data(item.fetched.raw_bytes, base_url=item.fetched.final_url)
@@ -466,7 +494,7 @@ class ParsePipeline:
                 self._fallback_parsed += 1
             else:
                 self._parsed += 1
-        self._complete(item, extracted, parse_ms, queue_wait_ms, 0.0, f"fallback/{threading.current_thread().name}")
+        self._complete(item, extracted, parse_ms, queue_wait_ms, 0.0, f"{worker_prefix}/{threading.current_thread().name}")
 
     def _complete(
         self,
@@ -481,6 +509,7 @@ class ParsePipeline:
             "queue_wait_ms": queue_wait_ms,
             "ipc_ms": ipc_ms,
             "parse_worker": parse_worker,
+            "route": item.route,
         }
         if self._needs_followup(extracted):
             # Rendering needs a per-thread browser: run it on a fetcher thread.

@@ -43,6 +43,7 @@ import math
 import random
 import statistics
 import sys
+import threading
 import time
 import uuid
 import warnings
@@ -54,6 +55,7 @@ from typing import Any, Callable, Iterable, Sequence
 from crawler.common import CrawlResult, UrlEntry, WorkerOversubscriptionWarning
 from crawler.parallel import crawl_entries_parallel
 from crawler.pipeline import start_parse_pool
+from crawler.router import RouterConfig
 from crawler.sequential import crawl_entries_sequential
 from experiments.compare import EXACT, SET, compare_results, results_digest
 from experiments.synthetic_site import (
@@ -102,6 +104,10 @@ RAW_FIELDS: tuple[str, ...] = (
     "parse_workers",
     "pool_startup_s",
     "pool_prestart_s",
+    "routes",
+    "utilization",
+    "imbalance",
+    "peak_rss_mb",
     "sum_queue_wait_s",
     "sum_ipc_s",
     "free_threaded_build",
@@ -187,7 +193,7 @@ def _run_threads_streaming(
     )
 
 
-def _hybrid(parse_mode: str) -> RunFn:
+def _hybrid(parse_mode: str, router: RouterConfig | None = None) -> RunFn:
     def _run(
         entries: list[UrlEntry], workers: int, kw: dict[str, Any], spec: SiteSpec, stats: dict[str, Any]
     ) -> list[CrawlResult]:
@@ -199,6 +205,7 @@ def _hybrid(parse_mode: str) -> RunFn:
             schedule="dynamic",
             parse_mode=parse_mode,
             parse_workers=workers,
+            router=router,
             run_stats=stats,
             **kw,
         )
@@ -253,6 +260,21 @@ VARIANTS: dict[str, Variant] = {
         "(start-up reported as pool_prestart_s, not included in wall_s)",
         _hybrid("process"),
         setup=_prestart_process_pool,
+    ),
+    "hybrid-static": Variant(
+        "hybrid-static",
+        True,
+        EXACT,
+        "hybrid-process with a static route: pages >= 32 KB to the process pool, the rest inline "
+        "(one fixed threshold, no per-page features)",
+        _hybrid("process", RouterConfig(mode="static")),
+    ),
+    "hybrid-adaptive": Variant(
+        "hybrid-adaptive",
+        True,
+        EXACT,
+        "hybrid-process with the adaptive router (crawler/router.py): inline / pool / split / render per page",
+        _hybrid("process", RouterConfig(mode="adaptive")),
     ),
 }
 DEFAULT_VARIANTS: tuple[str, ...] = ("seq", "threads", "threads-streaming", "hybrid-process")
@@ -455,6 +477,46 @@ def _entries_for(site: SyntheticSiteProcess) -> list[UrlEntry]:
     return [UrlEntry(id=i + 1, url=url) for i, url in enumerate(site.seed_urls())]
 
 
+class _PeakRss:
+    """Samples RSS of this process plus all its children every 50 ms (own thread,
+    reads only); peak_mb is the highest sum seen. Includes the test server thread."""
+
+    def __init__(self, interval: float = 0.05) -> None:
+        self.interval = interval
+        self.peak_mb = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="peak-rss", daemon=True)
+
+    def _sample(self) -> None:
+        try:
+            import psutil
+
+            me = psutil.Process()
+            total = me.memory_info().rss
+            for child in me.children(recursive=True):
+                try:
+                    total += child.memory_info().rss
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+            self.peak_mb = max(self.peak_mb, total / 1e6)
+        except Exception:  # noqa: BLE001 - memory sampling must never break a run
+            pass
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._sample()
+
+    def __enter__(self) -> "_PeakRss":
+        self._sample()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self._sample()
+
+
 def _timed_run(
     variant: Variant,
     entries: list[UrlEntry],
@@ -470,11 +532,12 @@ def _timed_run(
         kw = {**kw, **extra}
     try:
         gc.collect()
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), _PeakRss() as peak:
             warnings.simplefilter("ignore", WorkerOversubscriptionWarning)
             t0 = time.perf_counter()
             results = variant.run(entries, workers, kw, spec, stats)
             t1 = time.perf_counter()
+        stats["peak_rss_mb"] = peak.peak_mb
     finally:
         cleanup()
     return t1 - t0, results
@@ -609,6 +672,10 @@ def run_matrix(
                             "parse_workers": stats.get("parse_workers", p),
                             "pool_startup_s": stats.get("pool_startup_ms", 0.0) / 1000.0,
                             "pool_prestart_s": stats.get("pool_prestart_ms", 0.0) / 1000.0,
+                            "routes": ";".join(f"{k}={v}" for k, v in sorted(stats.get("route_counts", {}).items())),
+                            "utilization": stats.get("utilization"),
+                            "imbalance": stats.get("imbalance"),
+                            "peak_rss_mb": round(stats.get("peak_rss_mb", 0.0), 1),
                             "sum_queue_wait_s": stats.get("sum_queue_wait_ms", 0.0) / 1000.0,
                             "sum_ipc_s": stats.get("sum_ipc_ms", 0.0) / 1000.0,
                             "free_threaded_build": sysinfo["free_threaded_build"],

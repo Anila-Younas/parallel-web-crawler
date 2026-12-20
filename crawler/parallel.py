@@ -82,6 +82,14 @@ from crawler.pipeline import (
     PARSE_MODES,
     ParsePipeline,
 )
+from crawler.router import (
+    DEFAULT_INLINE_MAX_BYTES,
+    DEFAULT_SPLIT_MIN_BYTES,
+    DEFAULT_SPLIT_MIN_CUTS,
+    DEFAULT_STATIC_THRESHOLD_BYTES,
+    ROUTER_MODES,
+    RouterConfig,
+)
 from crawler.render import (
     DEFAULT_RENDER_MODE,
     DEFAULT_RENDER_WORKERS,
@@ -126,6 +134,7 @@ def crawl_entries_parallel(
     split_min_bytes: int = 0,
     split_max_chunks: int | None = None,
     parse_pool: Executor | None = None,
+    router: RouterConfig | None = None,
     run_stats: dict[str, Any] | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
@@ -185,6 +194,8 @@ def crawl_entries_parallel(
         raise ValueError("parse_queue_size must be >= 1")
     if parse_pool is not None and parse_mode == "inline":
         raise ValueError("parse_pool needs parse_mode thread or process")
+    if router is not None and router.mode != "off" and parse_mode == "inline":
+        raise ValueError("router needs parse_mode thread or process")
     if split_min_bytes < 0:
         raise ValueError("split_min_bytes must be >= 0")
     if split_min_bytes and parse_mode == "inline":
@@ -361,6 +372,7 @@ def crawl_entries_parallel(
                 split_min_bytes=split_min_bytes,
                 split_max_chunks=split_max_chunks,
                 parse_pool=parse_pool,
+                router=router,
             )
             stage_cm = pipeline
         with stage_cm as executor:
@@ -547,6 +559,7 @@ def crawl_entries_parallel(
         "parse_queue_size": parse_queue_size if parse_mode != "inline" else 0,
         "pool_startup_ms": round(pipeline.pool_startup_ms, 3) if pipeline else 0.0,
         "pool_prestarted": pipeline.pool_prestarted if pipeline else False,
+        "route_counts": pipeline.stats()["route_counts"] if pipeline else {},
         "fallback_parsed": pipeline.stats()["fallback_parsed"] if pipeline else 0,
         "pool_broken": pipeline.stats()["pool_broken"] if pipeline else None,
         "split_pages": pipeline.stats()["split_pages"] if pipeline else 0,
@@ -558,6 +571,8 @@ def crawl_entries_parallel(
     }
     if run_stats is not None:
         run_stats.update(stage_stats)
+        run_stats["utilization"] = metrics["utilization"]
+        run_stats["imbalance"] = metrics["imbalance"]
     emit_event(
         on_event,
         "run_finished",
@@ -616,6 +631,7 @@ def crawl_parallel(
     parse_queue_size: int = DEFAULT_PARSE_QUEUE_SIZE,
     split_min_bytes: int = 0,
     split_max_chunks: int | None = None,
+    router: RouterConfig | None = None,
     on_event: EventCallback | EventEmitter | None = None,
 ) -> list[CrawlResult]:
     """Load URLs from input_path, crawl in parallel (optionally BFS/monitored), and write outputs."""
@@ -656,6 +672,7 @@ def crawl_parallel(
             parse_queue_size=parse_queue_size,
             split_min_bytes=split_min_bytes,
             split_max_chunks=split_max_chunks,
+            router=router,
             on_event=on_event,
         ),
         output_path,
@@ -824,6 +841,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "(intra-page divide and conquer; needs --parse-mode thread|process; 0 = off, default).",
     )
     parser.add_argument(
+        "--route",
+        choices=list(ROUTER_MODES),
+        default="off",
+        help="Per-page parse route (needs --parse-mode thread|process): off (default), static "
+        "(pages >= --route-static-bytes to the pool, rest inline) or adaptive (size, safe cut "
+        "points, content type, JS heuristic; see crawler/router.py).",
+    )
+    parser.add_argument("--route-inline-max-bytes", type=int, default=DEFAULT_INLINE_MAX_BYTES,
+                        help="adaptive: parse pages up to this size inline (default: %(default)s).")
+    parser.add_argument("--route-split-min-bytes", type=int, default=DEFAULT_SPLIT_MIN_BYTES,
+                        help="adaptive: try to split pages of at least this size (default: %(default)s).")
+    parser.add_argument("--route-split-min-cuts", type=int, default=DEFAULT_SPLIT_MIN_CUTS,
+                        help="adaptive: minimum safe cut points to split (default: %(default)s).")
+    parser.add_argument("--route-static-bytes", type=int, default=DEFAULT_STATIC_THRESHOLD_BYTES,
+                        help="static: size threshold for the pool (default: %(default)s).")
+    parser.add_argument(
         "--split-max-chunks",
         type=int,
         default=None,
@@ -898,6 +931,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(str(exc))
     if args.split_min_bytes < 0:
         parser.error("--split-min-bytes must be >= 0")
+    if args.route != "off" and args.parse_mode == "inline":
+        parser.error("--route needs --parse-mode thread or process")
+    try:
+        args.router = RouterConfig(
+            mode=args.route,
+            inline_max_bytes=args.route_inline_max_bytes,
+            split_min_bytes=args.route_split_min_bytes,
+            split_min_cuts=args.route_split_min_cuts,
+            static_threshold_bytes=args.route_static_bytes,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.split_min_bytes and args.parse_mode == "inline":
         parser.error("--split-min-bytes needs --parse-mode thread or process")
     if args.split_max_chunks is not None and args.split_max_chunks < 2:
@@ -955,6 +1000,7 @@ def _run_cli_crawl(args: argparse.Namespace) -> list[CrawlResult]:
         parse_queue_size=args.parse_queue_size,
         split_min_bytes=args.split_min_bytes,
         split_max_chunks=args.split_max_chunks,
+        router=args.router,
     )
 
 

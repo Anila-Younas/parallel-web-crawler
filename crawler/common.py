@@ -82,6 +82,7 @@ CSV_FIELDNAMES: tuple[str, ...] = (
     "last_modified",
     "change_status",
     "volatile",
+    "route",  # parse route chosen by the router (crawler/router.py); empty when not routed
 )
 
 DEFAULT_TIMEOUT: float = 10.0
@@ -287,6 +288,9 @@ class CrawlResult:
     queue_wait_ms: float = 0.0
     ipc_ms: float = 0.0
     parse_worker: str = ""
+    # Parse route (inline/pool/split/render); the only stage field in results.csv,
+    # appended as the last column so existing columns keep their positions.
+    route: str = ""
 
     def to_csv_row(self) -> dict[str, object]:
         """Serialize scalar fields into a dict matching CSV_FIELDNAMES."""
@@ -322,6 +326,7 @@ class CrawlResult:
             "last_modified": self.last_modified,
             "change_status": self.change_status,
             "volatile": self.volatile,
+            "route": self.route,
         }
 
     def to_jsonl_dict(self) -> dict[str, object]:
@@ -1505,6 +1510,7 @@ def finish_fetched_page(
     queue_wait_ms: float = 0.0,
     ipc_ms: float = 0.0,
     parse_worker: str = "",
+    route: str = "",
     **event_extra: Any,
 ) -> CrawlResult:
     """Post-parse stage: optional render + re-parse, optional stability re-fetch, build record."""
@@ -1614,7 +1620,10 @@ def finish_fetched_page(
         queue_wait_ms=queue_wait_ms,
         ipc_ms=ipc_ms,
         parse_worker=parse_worker,
+        route=route,
     )
+    if route:
+        event_extra.setdefault("route", route)
     if parse_worker:
         event_extra.setdefault("queue_wait_ms", round(queue_wait_ms, 3))
         event_extra.setdefault("ipc_ms", round(ipc_ms, 3))
