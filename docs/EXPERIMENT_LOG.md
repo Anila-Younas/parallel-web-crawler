@@ -64,3 +64,10 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 - Run on BATTERY power (power_plugged = false), so do not compare with the 2026-12-20 crawl matrix, which ran on AC power. OpenMP ran in WSL, MPI in Windows processes.
 - Two earlier attempts were discarded: one was interrupted by laptop sleep (no files written); in one MPI run the waiting ranks spun at full CPU and slowed the serial reference (2.10 s at P=1, 3.15 s at P=8). Waiting ranks now sleep (`idle_barrier`) and mpi.csv was measured again.
 - Lab 11 (CUDA/GPU) skipped: no NVIDIA GPU on this laptop.
+
+## 2026-12-21 — Final project step 1: cold vs warm parse-pool start (small)
+- Command: `py -3.14 -m experiments.run_matrix --sizes small --variants seq hybrid-process hybrid-process-warm --workers 1 2 4 8 10 12 --reps 5 --out results/pool_start`
+- Code: commit b2dc961. On mains power (power_plugged = true, Balanced plan). `git_dirty` = true only because of untracked files (Lab/, the plan, the A3 .docx); no tracked file was changed.
+- Output: results/pool_start/raw_runs.csv (65 rows, all PASS-exact), summary.csv, system_info.json, run_meta.json, plots/.
+- `hybrid-process` = pool started inside the timed region (cold); `hybrid-process-warm` = pool started and warmed just before the timer (start-up in `pool_prestart_s`, not in `wall_s`).
+- Medium and large not run yet: `--sizes medium large --resume` into the same folder.

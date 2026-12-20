@@ -103,3 +103,20 @@ Synchronization:
 - MPI ranks share no memory. A URL belongs to exactly one rank (hash of its host), so two ranks never fetch the same page and per-host delay needs no messages.
 - Stop decisions use Allreduce, so all ranks leave the loop in the same iteration. Link exchange is a collective or Sendrecv: no circular wait.
 - Only rank 0 writes files. OpenMP threads write disjoint slots, or use a reduction, atomic or critical.
+
+## Step 1: cold vs warm parse-pool start (2026-12-21, small input)
+Numbers: `results/pool_start/summary.csv` and `raw_runs.csv`, means of 5 runs, mains power. T_seq = 4.38 s.
+
+| p | cold mean (s) | cold S | start-up inside (s) | warm mean (s) | warm S | start-up before timer (s) |
+|---|---|---|---|---|---|---|
+| 1 | 4.24 | 1.03 | 0.40 | 3.74 | 1.17 | 0.40 |
+| 2 | 3.40 | 1.29 | 0.49 | 2.74 | 1.60 | 0.44 |
+| 4 | 2.98 | 1.47 | 0.56 | 2.26 | 1.94 | 0.57 |
+| 8 | 3.14 | 1.39 | 0.83 | 2.09 | 2.10 | 0.89 |
+| 12 | 3.41 | 1.28 | 1.09 | 2.04 | 2.15 | 1.22 |
+
+- Start-up grows with p (0.40 s at p=1 to about 1.1-1.2 s at p=12): one spawned process per worker, each importing bs4/lxml.
+- Cold stops improving after p=4; warm keeps improving slowly up to p=12 (2.15x). On the small input, the cold curve's drop after p=4 is mostly start-up cost.
+- Warm saves a little more than the measured start-up at high p (p=12: 1.38 s saved vs 1.09 s start-up). Likely cause: freshly spawned processes are still slow for their first jobs (caches, page faults); not measured separately.
+- Warm at p=8-12 (2.04-2.09 s) is about the same as threads on the A3 small run (2.07 s at p=8, different day), so with start-up removed the process route no longer loses on small inputs.
+- Synchronization: unchanged. A pre-started pool is owned by the caller (`start_parse_pool`); the pipeline only submits to it and never shuts it down. One crawl at a time per pool; a pool that broke during a crawl must not be reused.
