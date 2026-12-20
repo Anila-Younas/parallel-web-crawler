@@ -1,0 +1,87 @@
+{
+  "command": [
+    "C:\\Users\\hp\\OneDrive\\Desktop\\Parallel Web Crawler\\experiments\\run_matrix.py",
+    "--sizes",
+    "small",
+    "--variants",
+    "seq",
+    "hybrid-process",
+    "hybrid-process-warm",
+    "--workers",
+    "1",
+    "2",
+    "4",
+    "8",
+    "10",
+    "12",
+    "--reps",
+    "5",
+    "--out",
+    "results/pool_start"
+  ],
+  "started_at_utc": "2026-12-20T22:39:33.663520+00:00",
+  "sizes": [
+    "small"
+  ],
+  "variants": {
+    "seq": "true sequential crawler (one Session, level BFS)",
+    "hybrid-process": "p fetch threads -> bounded queue -> one warm pool of p parse PROCESSES (level BFS; pool start-up inside the timed region, also reported as pool_startup_s)",
+    "hybrid-process-warm": "as hybrid-process, but the pool is started and warmed BEFORE the timed region (start-up reported as pool_prestart_s, not included in wall_s)"
+  },
+  "workers": [
+    1,
+    2,
+    4,
+    8,
+    10,
+    12
+  ],
+  "reps": 5,
+  "seed": 440,
+  "pages_override": null,
+  "timed_region": "perf_counter around the crawl call only: frontier/BFS bookkeeping + all fetches + all parses + coordinator result collection/ordering. Excluded: server start, warm-up, gc.collect, verification, all file I/O.",
+  "presets": {
+    "small": {
+      "n_pages": 40,
+      "seed": 440,
+      "n_hosts": 8,
+      "tree_branching": 4,
+      "out_degree_dist": "geometric",
+      "out_degree_mean": 6.0,
+      "preferential_fraction": 0.5,
+      "size_mix": [
+        {
+          "name": "small",
+          "fraction": 0.8,
+          "min_bytes": 4000,
+          "max_bytes": 6000
+        },
+        {
+          "name": "medium",
+          "fraction": 0.15,
+          "min_bytes": 180000,
+          "max_bytes": 220000
+        },
+        {
+          "name": "large",
+          "fraction": 0.05,
+          "min_bytes": 2000000,
+          "max_bytes": 3000000
+        }
+      ],
+      "latency_ms": 40.0,
+      "latency_jitter_ms": 10.0,
+      "bandwidth_bytes_per_s": 20000000.0,
+      "dynamic_fraction": 0.05,
+      "duplicate_fraction": 0.03,
+      "near_duplicate_fraction": 0.03,
+      "near_duplicate_mutation": 0.05,
+      "slow_fraction": 0.02,
+      "slow_extra_ms": 400.0,
+      "error_fraction": 0.02,
+      "hang_fraction": 0.0,
+      "hang_ms": 5000.0,
+      "dead_link_fraction": 0.05
+    }
+  }
+}

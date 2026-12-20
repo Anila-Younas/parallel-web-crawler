@@ -1,0 +1,13 @@
+shape,size_kb,safe_cuts,chunks_used,whole_s,split_s,speedup_split,all_equal
+sections,128,501,4,0.0722,0.0553,1.306,True
+sections,512,1941,4,0.2724,0.1889,1.442,True
+sections,2048,7656,4,1.1358,0.7651,1.484,True
+few-large,128,353,4,0.0498,0.0533,0.934,True
+few-large,512,1387,4,0.2073,0.1659,1.25,True
+few-large,2048,5524,4,0.8342,0.6411,1.301,True
+deep,128,8525,4,0.1605,0.0897,1.789,True
+deep,512,34038,4,0.7025,0.3686,1.906,True
+deep,2048,135718,4,2.7832,1.6492,1.688,True
+table,128,1,1,0.1054,0.1083,0.973,True
+table,512,1,1,0.3879,0.4045,0.959,True
+table,2048,1,1,1.6157,1.7142,0.943,True

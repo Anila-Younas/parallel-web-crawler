@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Parallel Web Crawler</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; color: #222; }
+  nav button { margin-right: 6px; padding: 6px 12px; }
+  section { display: none; margin-top: 12px; }
+  section.on { display: block; }
+  label { margin-right: 12px; }
+  table { border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  td, th { border: 1px solid #ccc; padding: 3px 6px; text-align: left; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; }
+  .box { flex: 1 1 420px; min-width: 320px; }
+  #log { font: 12px monospace; height: 140px; overflow: auto; background: #f6f6f6; padding: 4px; }
+</style>
+</head>
+<body>
+<h2>Parallel Web Crawler</h2>
+<nav>
+  <button data-s="launch">Launch</button><button data-s="live">Live</button>
+  <button data-s="results">Results</button><button data-s="corpus">Corpus</button>
+</nav>
+
+<section id="launch" class="on">
+  <label>Site <select id="size"></select></label>
+  <label>Fetch workers <input id="workers" type="number" value="4" min="1" max="32" style="width:4em"></label>
+  <label>Parse <select id="parse_mode"><option>inline</option><option>thread</option><option>process</option></select></label>
+  <label>Parse workers <input id="parse_workers" type="number" value="2" min="1" max="16" style="width:4em"></label>
+  <label>Route <select id="route"><option>off</option><option>static</option><option>adaptive</option></select></label>
+  <button id="go">Start crawl</button>
+  <p id="msg"></p>
+</section>
+
+<section id="live">
+  <p id="stat">idle</p>
+  <div class="row">
+    <div class="box"><canvas id="timeline" height="220"></canvas></div>
+    <div class="box"><canvas id="routes" height="220"></canvas></div>
+  </div>
+  <div class="row">
+    <div class="box"><canvas id="rate" height="180"></canvas></div>
+    <div class="box"><canvas id="delays" height="180"></canvas></div>
+  </div>
+  <div id="log"></div>
+</section>
+
+<section id="results">
+  <select id="files"></select>
+  <div id="rtable"></div>
+</section>
+
+<section id="corpus">
+  <input id="filter" placeholder="filter by url or title" size="40"> <span id="ccount"></span>
+  <h4>Link graph (node size = PageRank, top 300 pages)</h4>
+  <p id="gstat"></p>
+  <div id="graph" style="height:420px;border:1px solid #ccc"></div>
+  <h4>Duplicate clusters (same content hash)</h4>
+  <div id="dups"></div>
+  <h4>Pages</h4>
+  <div id="ctable"></div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === b.dataset.s));
+  if (b.dataset.s === "results") loadFiles();
+  if (b.dataset.s === "corpus") loadCorpus();
+});
+
+fetch("/api/presets").then(r => r.json()).then(p => $("size").innerHTML = p.map(x => `<option>${x}</option>`).join(""));
+
+function table(rows) {
+  if (!rows.length) return "<p>no rows</p>";
+  const cols = Object.keys(rows[0]);
+  const esc = v => String(v ?? "").replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+  return "<table><tr>" + cols.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>" +
+    rows.map(r => "<tr>" + cols.map(c => `<td>${esc(r[c])}</td>`).join("") + "</tr>").join("") + "</table>";
+}
+
+// ---- charts
+const workers = {}; // worker name -> row index
+const tl = new Chart($("timeline"), {type: "bar", data: {labels: [], datasets: [{label: "task (s)", data: [], backgroundColor: "#3b6ea8"}]},
+  options: {indexAxis: "y", animation: false, plugins: {title: {display: true, text: "Per-worker timeline"}, legend: {display: false}},
+            scales: {x: {type: "linear", title: {display: true, text: "seconds since start"}}}}});
+const routes = new Chart($("routes"), {type: "bar", data: {labels: ["inline", "pool", "split", "render"], datasets: [{label: "pages", data: [0, 0, 0, 0], backgroundColor: "#3b6ea8"}]},
+  options: {animation: false, plugins: {title: {display: true, text: "Pages per route"}, legend: {display: false}}}});
+const rate = new Chart($("rate"), {type: "line", data: {datasets: [{label: "pages finished", data: [], borderColor: "#3b6ea8", pointRadius: 0}]},
+  options: {animation: false, parsing: false, plugins: {title: {display: true, text: "Pages finished over time"}, legend: {display: false}},
+            scales: {x: {type: "linear", title: {display: true, text: "s"}}}}});
+const delays = new Chart($("delays"), {type: "scatter", data: {datasets: [{label: "host delay (s)", data: [], backgroundColor: "#a85a3b"}]},
+  options: {animation: false, parsing: false, plugins: {title: {display: true, text: "Politeness delays"}, legend: {display: false}},
+            scales: {x: {type: "linear", title: {display: true, text: "s"}}}}});
+
+let done = 0, dirty = false;
+function reset() {
+  for (const k in workers) delete workers[k];
+  tl.data.labels = []; tl.data.datasets[0].data = [];
+  routes.data.datasets[0].data = [0, 0, 0, 0];
+  rate.data.datasets[0].data = []; delays.data.datasets[0].data = [];
+  done = 0; $("log").textContent = ""; dirty = true;
+}
+function log(t) { const l = $("log"); l.textContent += t + "\n"; l.scrollTop = l.scrollHeight; }
+
+const es = new EventSource("/api/events");
+es.onmessage = m => {
+  const e = JSON.parse(m.data);
+  if (e.type === "task_finished") {
+    const w = e.worker || "?";
+    if (!(w in workers)) { workers[w] = tl.data.labels.length; tl.data.labels.push(w); }
+    tl.data.datasets[0].data.push({x: [e.t_start, e.t_end], y: w});
+    const i = ["inline", "pool", "split", "render"].indexOf(e.route);
+    if (i >= 0) routes.data.datasets[0].data[i]++;
+    done++; rate.data.datasets[0].data.push({x: e.t_end, y: done});
+    $("stat").textContent = `running: ${done} pages`;
+    dirty = true;
+  } else if (e.type === "host_delay") {
+    delays.data.datasets[0].data.push({x: e.rel_s, y: e.delay_s}); dirty = true;
+  } else if (e.type === "run_started" || e.type === "run_finished" || e.type === "parse_pool_ready") {
+    log(JSON.stringify(e));
+  } else if (e.type === "dashboard_done") {
+    $("stat").textContent = `done: ${e.pages} pages in ${e.wall_s} s (with live streaming on)`;
+  } else if (e.type === "dashboard_error") {
+    $("stat").textContent = "error: " + e.error;
+  }
+};
+setInterval(() => { if (dirty) { tl.update(); routes.update(); rate.update(); delays.update(); dirty = false; } }, 300);
+
+$("go").onclick = async () => {
+  reset();
+  const body = {size: $("size").value, workers: +$("workers").value, parse_mode: $("parse_mode").value,
+                parse_workers: +$("parse_workers").value, route: $("route").value};
+  const r = await fetch("/api/crawl", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const j = await r.json();
+  $("msg").textContent = r.ok ? "started, see Live" : (j.detail || "error");
+  if (r.ok) document.querySelector('nav button[data-s="live"]').click();
+};
+
+async function loadFiles() {
+  const f = await (await fetch("/api/results")).json();
+  $("files").innerHTML = f.map(x => `<option>${x}</option>`).join("");
+  $("files").onchange = async () => $("rtable").innerHTML = table(await (await fetch("/api/results/" + $("files").value)).json());
+  if (f.length) $("files").onchange();
+}
+
+let pages = [];
+async function loadCorpus() {
+  pages = await (await fetch("/api/pages")).json();
+  showCorpus();
+  const g = await (await fetch("/api/graph")).json();
+  $("gstat").textContent = `${g.total_nodes} pages, ${g.total_edges} links in the crawl`;
+  const maxr = Math.max(...g.nodes.map(n => n.rank), 1e-12);
+  const nodes = g.nodes.map(n => ({id: n.id, title: `${n.url}\nPageRank ${n.rank.toFixed(5)}`, value: n.rank / maxr, shape: "dot", color: "#3b6ea8"}));
+  if (window.vis) new vis.Network($("graph"), {nodes, edges: g.edges.map(e => ({...e, arrows: "to", color: "#bbb"}))},
+    {physics: {stabilization: {iterations: 150}}, nodes: {scaling: {min: 4, max: 30}}});
+  else $("graph").textContent = "graph library did not load (offline?)";
+  $("dups").innerHTML = g.duplicates.length ? table(g.duplicates.map((u, i) => ({cluster: i + 1, pages: u.length, urls: u.join("  ")}))) : "<p>none</p>";
+}
+function showCorpus() {
+  const q = $("filter").value.toLowerCase();
+  const rows = pages.filter(p => (p.url + " " + p.title).toLowerCase().includes(q));
+  $("ccount").textContent = `${rows.length} of ${pages.length} pages`;
+  $("ctable").innerHTML = table(rows.slice(0, 500));
+}
+$("filter").oninput = showCorpus;
+</script>
+</body>
+</html>

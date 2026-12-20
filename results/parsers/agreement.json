@@ -1,0 +1,20 @@
+{
+  "size": "small",
+  "pages": 39,
+  "pages_differing_per_field": {
+    "title": 0,
+    "meta_description": 0,
+    "canonical_url": 0,
+    "html_lang": 0,
+    "h1": 0,
+    "h2": 0,
+    "h3": 0,
+    "text": 0,
+    "word_count": 0,
+    "links": 0,
+    "images": 0,
+    "page_type": 0,
+    "content_hash": 0
+  },
+  "examples": {}
+}

@@ -29,7 +29,7 @@ This repository implements a complete **sequential baseline** and **`concurrent.
 │   ├── render.py                     # Optional per-thread Playwright JS rendering manager (--render, --render-workers)
 │   ├── snapshots.py                  # Noise-normalized hashing, snapshot persistence, conditional GET, difflib changes.csv
 │   ├── sequential.py                 # Sequential baseline crawler and CLI
-│   └── parallel.py                   # ThreadPoolExecutor parallel crawler and CLI (max 8 workers)
+│   └── parallel.py                   # ThreadPoolExecutor parallel crawler and CLI (1..--worker-limit workers, ≤64)
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py                   # Local ThreadingHTTPServer (static, js-app, next-data, changing, volatile, etag, huge, slow-drip, BFS site)
@@ -137,7 +137,8 @@ This repository implements a complete **sequential baseline** and **`concurrent.
 | `--monitor-interval` | `0.0` | Seconds to wait between monitoring runs |
 | `--max-bytes` | `2097152` (2 MiB) | Streaming byte cap per response (`truncated=true` if exceeded) |
 | `--schedule` *(parallel)* | `dynamic` | Scheduling strategy: `static-chunks`, `dynamic`, or `largest-first` |
-| `-w`, `--workers` *(parallel)* | `4` | Worker threads (`1..8` max) |
+| `-w`, `--workers` *(parallel)* | `4` | Worker threads, `1..--worker-limit`; prints a warning on stderr when above `os.cpu_count()` |
+| `--worker-limit` *(parallel)* | `64` | Upper bound accepted for `--workers` (itself capped at 64) |
 | `-t`, `--timeout` | `10.0` | Total per-request deadline / socket timeout (seconds) |
 | `-d`, `--delay` | `0.1` | Polite per-host minimum delay (seconds) |
 | `-r`, `--retries` | `0` | Bounded retries on transient timeouts, connection errors, or `429`/`5xx` |
@@ -170,6 +171,126 @@ python benchmark.py --scenario uneven
 ```
 
 ---
+
+## Assignment 3 Benchmark Harness (`experiments/`, `verify.py`)
+
+Everything below runs offline against a **seeded synthetic multi-host site** served by a
+separate local process (so server threads never share the crawler's GIL).
+
+| File | Purpose |
+|---|---|
+| `experiments/synthetic_site.py` | Deterministic site generator + keep-alive HTTP/1.1 server (page-size mix, link graph, latency, bandwidth cap, dynamic `__NEXT_DATA__` pages, exact/near duplicates, slow / 500 / hang pages, dead links) |
+| `experiments/run_matrix.py` | Serial + parallel runs for every size × p × rep; writes `raw_runs.csv`, `summary.csv`, `system_info.json`, `run_meta.json` |
+| `experiments/plots.py` | Time, speedup (ideal + Amdahl fit), efficiency, Karp–Flatt PNGs from `summary.csv` |
+| `experiments/compare.py` | Field-by-field output comparison used by the matrix and `verify.py` |
+| `verify.py` | Serial vs parallel output verification: boundary cases + small/large sites |
+| `scripts/*.ps1`, `Makefile` | Windows / Linux entry points |
+
+**Input sizes** (presets; serial times measured on the reference machine are logged in
+`docs/EXPERIMENT_LOG.md`): `small` = 40 pages, `medium` = 220 pages, `large` = 640 pages,
+8 hosts, size mix 80 % ~5 KB / 15 % ~200 KB / 5 % ~2–3 MB, 40 ± 10 ms latency, 20 MB/s
+per connection, seed 440. `tiny` (40 small pages, 5 ms latency) is for tests only.
+
+**Timed region** (identical for every variant): `perf_counter()` around the crawl call only —
+frontier/BFS bookkeeping, every fetch, every parse, and the coordinator's result collection
+and ordering. Server start-up, warm-up, `gc.collect()`, verification and all file I/O are
+outside it. Speedup uses `T_seq` = mean of the **true sequential** crawler (`seq`);
+`threads` at p = 1 is reported separately to expose pool overhead.
+
+**Metrics** (`summary.csv`): mean, sample std, min/max, CV, `S(p)=T_seq/T(p)`,
+`E(p)=S/p`, Karp–Flatt `e(p)=(1/S−1/p)/(1−1/p)`, least-squares Amdahl serial fraction `f`
+(fit of `T(p)/T_seq = f + (1−f)/p`), and the Amdahl-predicted speedup next to the measured one.
+Every timed run is verified against an untimed serial reference (`verified` column).
+
+```powershell
+# Windows (PowerShell). Use -Python "py -3.14t" for the free-threaded build.
+powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
+powershell -ExecutionPolicy Bypass -File scripts\verify.ps1            # add -Quick for a 1-minute check
+powershell -ExecutionPolicy Bypass -File scripts\run_experiments.ps1   # full matrix + env evidence + plots
+powershell -ExecutionPolicy Bypass -File scripts\run_experiments.ps1 -Resume   # continue an interrupted run
+
+# Direct commands
+py -3.14 -m experiments.run_matrix --sizes small medium large --workers 1 2 4 8 10 12 --reps 5 --out results
+py -3.14 -m experiments.run_matrix --summarize-only --out results
+py -3.14 -m experiments.plots --summary results/summary.csv --out results/plots
+py -3.14 -m experiments.synthetic_site describe --preset large
+py -3.14 verify.py --sizes small large --report results/verify_report.json
+```
+
+`run_matrix` refuses to overwrite an existing `raw_runs.csv`; pass `--resume` to continue it
+or `--overwrite` to move it to `*.bak` first.
+
+**Equivalence guarantees checked by `verify.py`:** level-BFS output is *exactly* equal to the
+serial output (ids, depths, parents, content) for any p and schedule. The streaming
+(Mercator) frontier is only *set*-equal (same URLs, same per-URL content), and only when
+neither `--max-pages` nor `--depth` truncates the crawl; `verify.py` includes the two
+counterexamples (different URL set when max-pages binds; different depth/parent for the same
+URL) as explicit checks.
+
+## Hybrid Pipeline: I/O Threads → CPU Parse Pool (`--parse-mode`)
+
+| `--parse-mode` | Where parsing runs | Parallel parse on a GIL build? |
+|---|---|---|
+| `inline` *(default)* | inside the fetcher thread (original design) | no — BeautifulSoup tree building holds the GIL |
+| `thread` | separate parse **thread** pool fed by a bounded queue | no on a GIL build; yes on a free-threaded build |
+| `process` | one warm **ProcessPoolExecutor** (spawn) created once per run, fed by a bounded queue | yes — one GIL per process; costs pickling/IPC |
+
+Flags (parallel crawler): `--parse-mode {inline,thread,process}`, `--parse-workers N`
+(default = `--workers`), `--parse-queue-size Q` (default 32; fetchers block when it is
+full = backpressure). `--stability-check` requires `--parse-mode inline`.
+
+```powershell
+py -3.14 -m crawler.parallel sample_urls.txt -w 8 --parse-mode process --parse-workers 8 -o results.csv
+```
+
+Per-page stage timings are attached to `task_finished` events (`fetch_ms`, `queue_wait_ms`,
+`parse_ms`, `ipc_ms` = submit→result time minus in-worker parse time, `parse_worker`); the
+pool start-up cost is reported in the `parse_pool_ready` event and in the benchmark's
+`pool_startup_s` column. If a parse worker process dies, the run emits `parse_pool_failed`,
+re-parses affected pages inline, and still completes with identical output.
+
+**Cold vs warm pool start.** `hybrid-process` starts its pool inside the timed region
+("cold", the honest end-to-end number, start-up also in `pool_startup_s`).
+`hybrid-process-warm` starts and warms the pool just *before* the timer and passes it in
+(`crawl_entries_parallel(..., parse_pool=pool)` with a pool from
+`crawler.pipeline.start_parse_pool`); its start-up is recorded in `pool_prestart_s` and is not
+part of `wall_s`. The caller owns such a pool and shuts it down.
+
+```powershell
+py -3.14 -m experiments.run_matrix --sizes small --variants seq hybrid-process hybrid-process-warm `
+    --workers 1 2 4 8 10 12 --reps 5 --out results/pool_start
+```
+
+### Free-threaded CPython 3.14 (no GIL)
+
+From the official docs — [Using Python on Windows](https://docs.python.org/3.14/using/windows.html)
+("Installing free-threaded binaries") and the
+[free-threading HOWTO](https://docs.python.org/3.14/howto/free-threading-python.html):
+
+* Install with the Python install manager: `py install 3.14t` (tags with a `t` suffix are the
+  free-threaded builds). The traditional python.org installer offers a
+  "Download free-threaded binaries" option under *Customize installation*.
+* Run it with `py -V:3.14t` (or `python3.14t.exe` when the global aliases directory is on `PATH`).
+* `python -VV` / `sys.version` contain "free-threading build"; `sys._is_gil_enabled()` reports
+  whether the GIL is actually disabled in the running process;
+  `sysconfig.get_config_var("Py_GIL_DISABLED")` identifies the build.
+* Importing a C extension not marked as free-threading-safe re-enables the GIL (with a warning).
+  `crawler/parser_backend.py` therefore probes, before bs4 is imported, whether the installed
+  lxml keeps the GIL disabled; if not, it uses bs4's pure-Python `html.parser` and blocks lxml
+  for that process. Override with `CRAWLER_HTML_PARSER=lxml|html.parser`. The chosen backend
+  and GIL status are recorded in `system_info.json` and in every benchmark row.
+* The free-threaded build needs its own packages: `py -V:3.14t -m pip install -r requirements.txt`.
+
+```powershell
+py -V:3.14t -m pytest -q
+py -3.14 -m experiments.gil_comparison --python "py -3.14" --python "py -V:3.14t" --out results/gil
+```
+
+`experiments/gil_comparison.py` compares, on a parse-heavy site (60 % ~200 KB, 40 % ~1 MB pages,
+5 ms latency): `threads` (inline parse), `hybrid-thread`, and `hybrid-process`, each against its
+own serial baseline, for every interpreter given. Because a free-threaded run may be forced onto
+`html.parser`, the GIL interpreter is measured with **both** `lxml` and `html.parser`, so the GIL
+effect can be read at equal backend.
 
 ## Architecture & Static vs. Dynamic Pages
 
@@ -242,3 +363,107 @@ Workload: `80%` ~5 KB (`32` URLs), `15%` ~200 KB (`6` URLs), `5%` ~3 MB (`2` URL
 1. **10elements/crawler** (`https://github.com/10elements/crawler`) — *License:* No `LICENSE` file or explicit license terms are present (`README.md` leaves `## License` blank); default copyright applies, and no code was copied or imported. Learned `ThreadPoolExecutor` setup and GIL concurrency tradeoffs.
 2. **erikvanzijst Python crawler gist** (`https://gist.github.com/71fc21fb10b8a112b741b7c152cb6248`) — *License:* No `LICENSE` file or license header present; default copyright applies, and no code was copied or imported. Learned comparable `st.py`/`mt.py`/`mp.py` architecture and why thread-local `requests.Session` + worker return records avoid shared-state races.
 3. **Academic & Technical References:** Cho & Garcia-Molina (*Parallel Crawlers*, WWW 2002), Heydon & Najork (*Mercator*, 1999), Python Standard Library docs (`concurrent.futures`, `urllib.robotparser`, `urllib.parse`, `difflib`, `csv`, `threading`, `time.perf_counter`), Requests docs, Beautiful Soup 4 docs, and Playwright Python docs.
+
+## Corpus Analytics (Phase 3)
+
+```powershell
+py -3.14 -m analytics.corpus generate --docs small --out corpus.db     # or: import results\pages.jsonl
+py -3.14 -m analytics dedup    --db corpus.db --workers 4 --scheme dynamic   # MinHash + LSH + union-find
+py -3.14 -m analytics pagerank --db corpus.db --workers 4 --partition nnz
+py -3.14 -m analytics search   "query words" --db corpus.db --workers 4 -k 10  # MapReduce TF-IDF
+py -3.14 -m analytics.bench                                             # A3 matrix -> results\analytics\
+```
+
+`--workers 1` is the serial baseline. Sizes: small/medium/large = 5k/20k/50k documents
+(PageRank: 200k/800k/2M-node generated graphs). Every parallel run is checked against
+the serial result: identical clusters and postings, PageRank ranks within 1e-9.
+Variants: `static`, `cyclic`, `dynamic` partitioning for MinHash and TF-IDF; `rows` vs
+`nnz` row blocks for PageRank. Each raw row records imbalance = max(busy)/mean(busy) − 1.
+
+## Intra-page Divide and Conquer (Phase 4)
+
+```powershell
+py -3.14 -m crawler.parallel urls.txt -w 8 --parse-mode process --split-min-bytes 65536 [--split-max-chunks 4]
+py -3.14 -m experiments.intrapage_crossover            # crossover by page size -> results\intrapage\
+```
+
+Pages of at least `--split-min-bytes` are cut (only between children of plain block containers such as
+div/main/section/ul) into up to `--split-max-chunks` fragments (default `--parse-workers`). The fragments
+are parsed in the parse pool and merged in document order (`crawler/intrapage.py`). The output is the
+same as a whole-page parse; this is tested in `tests/test_intrapage.py` and checked on every run of the
+crossover experiment. The option needs `--parse-mode thread` or `process`.
+
+## OpenMP and MPI Parts (`hpc/`)
+
+Techniques from course Labs 1-10 applied (Lab 11, CUDA, is skipped: no NVIDIA GPU) to the crawled corpus. The concept-by-concept map is in
+[docs/LAB_COVERAGE.md](docs/LAB_COVERAGE.md).
+
+Setup (Windows PowerShell). A separate environment keeps the packages used by the Assignment 3
+benchmark unchanged:
+
+```powershell
+py -3.14 -m venv "$HOME\.venvs\pdc-labs"
+& "$HOME\.venvs\pdc-labs\Scripts\python.exe" -m pip install -r requirements-labs.txt
+py -3.14 -m hpc.envcheck        # what can this machine run?
+```
+
+OpenMP needs gcc, either on PATH or inside WSL (`sudo apt install build-essential`).
+
+```powershell
+# OpenMP: all tools, or one of selftest team stats schedule sync index pipeline diff budget
+py -3.14 -m hpc.native --cmd all --docs 2000 --threads 1 2 4 8
+py -3.14 -m hpc.native --cmd schedule --threads 8
+
+# MPI: hpc.mpirun finds mpiexec and the environment above
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_pagerank --nodes 200000          # add --weak for weak scaling
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_plan --pages 100000
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_crawl sample_urls.txt --output results.csv
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_crawl sample_urls.txt --mode master --output results.csv
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_deadlock --order unsafe --synchronous   # deadlocks on purpose, then aborts
+
+# Measurements -> results/labs/*.csv, and tests
+py -3.14 -m experiments.lab_bench
+py -3.14 -m pytest -q tests/test_hpc.py
+```
+
+## Final Project (steps 1-8, 10)
+
+Install (core plus the dashboard; Playwright is optional):
+
+```bash
+pip install -r requirements.txt -r requirements-dashboard.txt
+pip install -r requirements-render.txt && playwright install chromium   # optional, browser rendering
+```
+
+Reproduce every result (long, run on mains power), or pick steps, or just print the commands:
+
+```bash
+py -3.14 scripts/reproduce_all.py
+py -3.14 scripts/reproduce_all.py --only 3 7a
+py -3.14 scripts/reproduce_all.py --list
+```
+
+| step | what | output |
+|---|---|---|
+| 1 | cold vs warm parse pool | `results/pool_start/` |
+| 2 | per-page router: fixed vs static vs adaptive (`--route`) | `results/router/` |
+| 3 | backpressure: queue size x fetch/parse mix | `results/backpressure/` |
+| 4 | lxml vs html.parser agreement, GIL comparison | `results/parsers/`, `results/gil/` |
+| 5 | intra-page split by page structure | `results/intrapage_structure/` |
+| 6 | dynamic content: plain vs embedded JSON vs browser | `results/dynamic/` |
+| 7 | PageRank / TF-IDF / MinHash scaling, PageRank on the crawled graph | `results/analytics_final/`, `results/pagerank_crawl/` |
+| 8 | dashboard streaming overhead | `results/dashboard_overhead/` |
+
+Router on the command line (needs a parse pool):
+
+```bash
+py -3.14 -m crawler.parallel sample_urls.txt --parse-mode process --parse-workers 4 --route adaptive
+```
+
+### Dashboard
+
+```bash
+py -3.14 -m dashboard.app        # open http://127.0.0.1:8000
+```
+
+Launch a crawl of a local synthetic site (tiny/small/medium), watch it live (per-worker timeline, pages per route, pages finished over time, politeness delays), browse any `results/*/summary.csv`, and filter the pages of the last crawl. Chart.js loads from a CDN; there is no build step. Everything runs offline on 127.0.0.1.

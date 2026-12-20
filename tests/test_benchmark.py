@@ -54,11 +54,15 @@ def test_benchmark_arg_parser_and_worker_limit() -> None:
     assert live_args.reps == 2
     assert live_args.timeout == 7.5
 
-    with pytest.raises(ValueError, match="between 1 and 8"):
-        validate_worker_counts([1, 2, 16])
+    # The former hard cap of 8 is gone: 10 and 12 (the A3 matrix) are valid.
+    assert validate_worker_counts([1, 2, 4, 8, 10, 12]) == [1, 2, 4, 8, 10, 12]
+    with pytest.raises(ValueError, match="between 1 and 64"):
+        validate_worker_counts([1, 2, 65])
+    with pytest.raises(ValueError, match="between 1 and 64"):
+        validate_worker_counts([0])
 
     with pytest.raises(SystemExit):
-        benchmark_main(["--workers", "1", "9"])
+        benchmark_main(["--workers", "1", "65"])
 
 
 def test_default_output_paths_are_distinct_for_local_and_live() -> None:

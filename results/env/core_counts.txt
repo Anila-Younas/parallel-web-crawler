@@ -1,0 +1,4 @@
+﻿os.cpu_count 12
+physical 10
+logical 12
+gil_enabled True

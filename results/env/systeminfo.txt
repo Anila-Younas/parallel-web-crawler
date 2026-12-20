@@ -1,0 +1,68 @@
+﻿
+Host Name:                     DESKTOP-4H2N4PI
+OS Name:                       Microsoft Windows 11 Pro
+OS Version:                    10.0.26300 N/A Build 26300
+OS Manufacturer:               Microsoft Corporation
+OS Configuration:              Standalone Workstation
+OS Build Type:                 Multiprocessor Free
+Registered Owner:              hp
+Registered Organization:       N/A
+Product ID:                    00355-63080-54275-AAOEM
+Original Install Date:         30/07/2026, 22:43:46
+System Boot Time:              13/12/2026, 10:01:16
+System Manufacturer:           HP
+System Model:                  HP EliteBook 640 14 inch G9 Notebook PC
+System Type:                   x64-based PC
+Processor(s):                  1 Processor(s) Installed.
+                               [01]: Intel64 Family 6 Model 154 Stepping 4 GenuineIntel ~1600 Mhz
+BIOS Version:                  HP U75 Ver. 01.19.01, 15/07/2026
+Windows Directory:             C:\WINDOWS
+System Directory:              C:\WINDOWS\system32
+Boot Device:                   \Device\HarddiskVolume1
+System Locale:                 en-us;English (United States)
+Input Locale:                  en-us;English (United States)
+Time Zone:                     (UTC+05:00) Islamabad, Karachi
+Total Physical Memory:         16,016 MB
+Available Physical Memory:     2,608 MB
+Virtual Memory: Max Size:      23,967 MB
+Virtual Memory: Available:     1,423 MB
+Virtual Memory: In Use:        22,544 MB
+Page File Location(s):         C:\pagefile.sys
+Domain:                        WORKGROUP
+Logon Server:                  \\DESKTOP-4H2N4PI
+Hotfix(s):                     5 Hotfix(s) Installed.
+                               [01]: KB5137299
+                               [02]: KB5054156
+                               [03]: KB5121794
+                               [04]: KB5143899
+                               [05]: KB5135565
+Network Card(s):               2 NIC(s) Installed.
+                               [01]: Intel(R) Ethernet Connection (16) I219-LM
+                                     Connection Name: Ethernet
+                                     Status:          Media disconnected
+                               [02]: Intel(R) Wi-Fi 6E AX211 160MHz
+                                     Connection Name: Wi-Fi
+                                     DHCP Enabled:    Yes
+                                     DHCP Server:     10.0.0.110
+                                     IP address(es)
+                                     [01]: 172.16.19.197
+                                     [02]: fe80::e81e:7e7b:2c34:edc2
+Virtualization-based security: Status: Running
+                               Required Security Properties:
+                                     Base Virtualization Support
+                               Available Security Properties:
+                                     Base Virtualization Support
+                                     DMA Protection
+                                     UEFI Code Readonly
+                                     SMM Security Mitigations 1.0
+                                     Mode Based Execution Control
+                                     APIC Virtualization
+                               Services Configured:
+                                     Hypervisor enforced Code Integrity
+                               Services Running:
+                                     Hypervisor enforced Code Integrity
+                                     Hypervisor-Enforced Paging Translation
+                               App Control for Business policy: Enforced
+                               App Control for Business user mode policy: Enforced
+                               Security Features Enabled:
+Hyper-V Requirements:          A hypervisor has been detected. Features required for Hyper-V will not be displayed.

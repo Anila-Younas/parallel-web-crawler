@@ -1,0 +1,53 @@
+{
+  "collected_at_utc": "2026-12-20T23:48:12.984525+00:00",
+  "cpu": "12th Gen Intel(R) Core(TM) i5-1245U",
+  "physical_cores": 10,
+  "logical_cores": 12,
+  "os_cpu_count": 12,
+  "cpu_freq": {
+    "current_mhz": 1520.0,
+    "max_mhz": 1600.0
+  },
+  "ram_total_gb": 15.64,
+  "ram_available_gb_at_start": 3.84,
+  "os": "Windows-11-10.0.26300-SP0",
+  "os_release": "11",
+  "os_version": "10.0.26300",
+  "python_version": "3.14.7",
+  "python_full_version": "3.14.7 (tags/v3.14.7:823f032, Aug  5 2026, 10:51:32) [MSC v.1944 64 bit (AMD64)]",
+  "python_implementation": "CPython",
+  "python_executable": "C:\\Users\\hp\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+  "python_build": [
+    "tags/v3.14.7:823f032",
+    "Aug  5 2026 10:51:32"
+  ],
+  "free_threaded_build": false,
+  "gil_enabled": true,
+  "bs4_parser": "lxml",
+  "packages": {
+    "requests": "2.34.2",
+    "urllib3": "2.8.0",
+    "beautifulsoup4": "4.15.0",
+    "lxml": "6.2.1",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "matplotlib": "3.11.2",
+    "psutil": "7.2.2",
+    "pytest": "9.2.0",
+    "fastapi": "0.168.1",
+    "uvicorn": "0.57.0",
+    "playwright": null,
+    "mpi4py": null
+  },
+  "power": {
+    "battery_percent": 99,
+    "power_plugged": true,
+    "power_scheme": "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  },
+  "git_commit": "d2cdced7e2e2acc8ac4af7c71c835942bde3c214",
+  "git_dirty": true,
+  "experiment": "dashboard_overhead",
+  "size": "small",
+  "workers": 8,
+  "reps": 3
+}

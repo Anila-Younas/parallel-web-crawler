@@ -104,6 +104,20 @@ def test_repeated_urls_deduplicated_with_stable_ids(
     assert [row["url"] for row in rows] == [u1, u2]
 
 
+def test_load_urls_strips_utf8_bom(tmp_path: Path) -> None:
+    # Windows PowerShell 5.1 `Set-Content -Encoding utf8` writes a BOM.
+    bom_empty = tmp_path / "bom_empty.txt"
+    bom_empty.write_bytes(b"\xef\xbb\xbf\r\n")
+    assert load_urls(bom_empty) == []
+
+    bom_urls = tmp_path / "bom_urls.txt"
+    bom_urls.write_bytes(b"\xef\xbb\xbfhttp://example.com/a\r\nhttp://example.com/b\r\n")
+    assert [e.url for e in load_urls(bom_urls)] == [
+        "http://example.com/a",
+        "http://example.com/b",
+    ]
+
+
 def test_invalid_urls_do_not_stop_crawl(
     tmp_path: Path, local_server: LocalServerHandle
 ) -> None:
@@ -140,6 +154,17 @@ def test_invalid_urls_do_not_stop_crawl(
     assert rows[5]["error"] == ""
 
 
+# Windows does not fail a connect() to a closed loopback port immediately: the
+# TCP stack treats the RST as transient and re-sends the SYN (TcpMaxConnect-
+# Retransmissions), so "connection refused" surfaces only after ~2 s, and the
+# crawler hits it twice per URL (robots.txt, then the page). With a 3 s budget
+# a loaded CI box could cross the connect timeout, and requests then raises
+# ConnectTimeout (a Timeout subclass) -> "timed out" instead of "connection
+# error". The budget below is far above that retry window, so the assertion
+# still distinguishes refusal from timeout; Linux/macOS refuse in <1 ms.
+REFUSED_CONNECT_BUDGET_S = 15.0
+
+
 def test_unavailable_pages_and_non_html(
     tmp_path: Path, local_server: LocalServerHandle
 ) -> None:
@@ -161,11 +186,26 @@ def test_unavailable_pages_and_non_html(
 
     seq_csv = tmp_path / "seq.csv"
     par_csv = tmp_path / "par.csv"
-    crawl_sequential(urls_file, seq_csv, timeout=3.0, min_delay=0.0)
-    crawl_parallel(urls_file, par_csv, max_workers=4, timeout=3.0, min_delay=0.0)
+    crawl_sequential(
+        urls_file, seq_csv, timeout=REFUSED_CONNECT_BUDGET_S, min_delay=0.0
+    )
+    crawl_parallel(
+        urls_file,
+        par_csv,
+        max_workers=4,
+        timeout=REFUSED_CONNECT_BUDGET_S,
+        min_delay=0.0,
+    )
 
     rows = _assert_equivalent_csv(seq_csv, par_csv)
     assert len(rows) == 5
+    _, seq_rows = _read_csv_rows(seq_csv)
+    # The refusal must be reported as such, never as an expired timeout, and
+    # it must arrive well inside the budget (i.e. the OS refused; we did not
+    # merely wait the timeout out).
+    for refused_row in (seq_rows[2], rows[2]):
+        assert "timed out" not in refused_row["error"].lower()
+        assert float(refused_row["fetch_duration"]) < REFUSED_CONNECT_BUDGET_S * 0.8
 
     # 1: 404
     assert rows[0]["status"] == "404"
@@ -210,6 +250,11 @@ def test_request_timeout_handled_cleanly(
     assert len(rows) == 2
     assert rows[0]["status"] == ""
     assert "timed out" in rows[0]["error"].lower()
+    # /very-slow answers after 1.2 s; the 0.3 s client timeout must have fired
+    # first. Bound is generous for Windows' ~15.6 ms default timer tick.
+    _, seq_rows = _read_csv_rows(seq_csv)
+    for timed_out_row in (seq_rows[0], rows[0]):
+        assert float(timed_out_row["fetch_duration"]) < 1.1
     assert rows[1]["status"] == "200"
     assert rows[1]["title"] == "Fast Page after"
     assert rows[1]["error"] == ""
