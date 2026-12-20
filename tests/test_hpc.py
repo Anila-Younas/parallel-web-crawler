@@ -1,4 +1,4 @@
-"""OpenMP, MPI and CUDA parts against serial references. Skipped if a tool is missing."""
+"""OpenMP and MPI parts against serial references. Skipped if a tool is missing."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from analytics.corpus import Corpus, generate_corpus, tokenize
 from experiments.lab_bench import bench_crawl, run_mpi
 from experiments.synthetic_site import get_preset
 from hpc import mpirun
-from hpc.gpu import blocks_for, reference
 from hpc.mpirun import find_mpiexec, mpi_python
 from hpc.native import Toolchain, export_corpus, run_command
 
@@ -115,31 +114,3 @@ def test_mpi_safe_orders_finish_and_unsafe_order_deadlocks(mpi):
         assert r.returncode == 0 and "PASS" in r.stdout
     r = mpirun.run(4, "hpc.mpi_deadlock", ["--order", "unsafe", "--synchronous", "--size", "1", "--limit", "2"], capture=True, timeout=60)
     assert r.returncode != 0 and "PASS" not in r.stdout
-
-
-# -- CUDA -------------------------------------------------------------------
-
-
-def test_gpu_helpers():
-    assert [blocks_for(1000, t) for t in (128, 256, 1024)] == [8, 4, 1]
-    assert np.allclose(reference(np.zeros(2, np.float32), np.ones(2, np.float32)), 3.0)
-
-
-def test_gpu_kernels_in_simulator():
-    """Correctness only. Uses this Python, or the WSL lab environment on Windows."""
-    args = ["-m", "hpc.gpu", "--simulate", "--pages", "203", "--threads", "64"]
-    commands = [[sys.executable, *args]]
-    if sys.platform == "win32":
-        commands.append(["wsl", "--", "bash", "-c", "~/.venvs/pdc-labs/bin/python " + " ".join(args)])
-    for cmd in commands:
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=mpirun.REPO, env=os.environ)
-        except FileNotFoundError:
-            continue
-        lines = [s for s in r.stdout.splitlines() if s.startswith("{")]
-        if lines:
-            row = json.loads(lines[-1])
-            assert r.returncode == 0 and row["ok"] and row["index_ok"] and row["add_ok"]
-            assert row["blocks"] == 4 and row["idle_threads"] == 53
-            return
-    pytest.skip("numba-cuda is not installed")

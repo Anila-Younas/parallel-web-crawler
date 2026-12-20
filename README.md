@@ -381,9 +381,9 @@ are parsed in the parse pool and merged in document order (`crawler/intrapage.py
 same as a whole-page parse; this is tested in `tests/test_intrapage.py` and checked on every run of the
 crossover experiment. The option needs `--parse-mode thread` or `process`.
 
-## OpenMP, MPI and CUDA Parts (`hpc/`)
+## OpenMP and MPI Parts (`hpc/`)
 
-Techniques from course Labs 1-11 applied to the crawled corpus. The concept-by-concept map is in
+Techniques from course Labs 1-10 applied (Lab 11, CUDA, is skipped: no NVIDIA GPU) to the crawled corpus. The concept-by-concept map is in
 [docs/LAB_COVERAGE.md](docs/LAB_COVERAGE.md).
 
 Setup (Windows PowerShell). A separate environment keeps the packages used by the Assignment 3
@@ -408,10 +408,6 @@ py -3.14 -m hpc.mpirun -n 4 hpc.mpi_plan --pages 100000
 py -3.14 -m hpc.mpirun -n 4 hpc.mpi_crawl sample_urls.txt --output results.csv
 py -3.14 -m hpc.mpirun -n 4 hpc.mpi_crawl sample_urls.txt --mode master --output results.csv
 py -3.14 -m hpc.mpirun -n 4 hpc.mpi_deadlock --order unsafe --synchronous   # deadlocks on purpose, then aborts
-
-# CUDA: needs an NVIDIA GPU (for example Google Colab); --simulate checks correctness only
-python -m hpc.gpu --pages 1000003
-python -m hpc.gpu --simulate --pages 1003
 
 # Measurements -> results/labs/*.csv, and tests
 py -3.14 -m experiments.lab_bench

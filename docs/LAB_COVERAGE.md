@@ -1,4 +1,4 @@
-# Lab concepts in this project (Labs 1-11)
+# Lab concepts in this project (Labs 1-10; Lab 11 skipped)
 
 Where each concept from the lab manuals and tasks is used, and what it does for the crawler.
 
@@ -11,10 +11,9 @@ Where each concept from the lab manuals and tasks is used, and what it does for 
 
 | Concept | Where | Use | Status |
 |---|---|---|---|
-| Tool checklist (GCC, OpenMP, MPI, CUDA, OpenCL) | `hpc/envcheck.py` | shows what this machine can run | New |
+| Tool checklist (GCC, OpenMP, MPI) | `hpc/envcheck.py` | shows what this machine can run | New |
 | Sequential, parallel, distributed | `crawler/sequential.py`, `crawler/parallel.py`, `hpc/mpi_crawl.py` | the same crawl in three models | Before + New |
 | Sum with reduction, speedup | C `stats` | words in the corpus | New |
-| OpenCL | `hpc/envcheck.py` | detection only, as in the lab task | Blocked on this laptop, see Limits |
 
 ## Lab 2: OpenMP basics
 
@@ -103,21 +102,12 @@ Where each concept from the lab manuals and tasks is used, and what it does for 
 | Backtracking with pruning | C `budget` | best pages to re-crawl under a byte budget and a per-host limit (in place of N-Queens) | New |
 | Private state per branch, static vs dynamic | C `budget` | uneven search branches | New |
 
-## Lab 11: CUDA
+## Lab 11: CUDA / GPU
 
-| Concept | Where | Use | Status |
-|---|---|---|---|
-| Host/device steps, copies, synchronize | `hpc/gpu.py` | score every page | New, simulator only |
-| Kernel, device function, SPMD | `squash`, `sigmoid` | text score to 0..1 | New, simulator only |
-| Blocks, threads, global index, bounds check | `thread_map`, `blocks_for` | one thread per page | New, simulator only |
-| Vector addition, SAXPY, grid-stride loop | `add`, `saxpy` | add the PageRank part | New, simulator only |
-| CUDA events: copy vs kernel time | `hpc/gpu.py` | printed only on a real GPU | Not measured |
+Skipped. This laptop has no NVIDIA GPU, so there is no CUDA or OpenCL code in the project.
 
 ## Limits
 
-- **CUDA:** this laptop has no NVIDIA GPU. The kernels were checked for correctness in Numba's
-  simulator. There are no GPU timings; for those, run `hpc/gpu.py` on Google Colab (T4).
-- **OpenCL:** a Windows Application Control policy blocks the pyopencl library. Not bypassed.
 - **MPI:** all ranks ran on one laptop, so no real network was involved.
 - **OpenMP:** compiled with gcc inside WSL. Compare its times only with each other.
 - **MPI crawl:** has no `--max-pages` and no rendering. It finds the same pages with the same content
