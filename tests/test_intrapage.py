@@ -146,3 +146,18 @@ def test_split_cli_error_messages(tmp_path, capsys) -> None:
     with pytest.raises(SystemExit):
         parallel_main([str(urls), "--parse-mode", "thread", "--split-max-chunks", "1"])
     assert "--split-max-chunks must be >= 2" in capsys.readouterr().err
+
+
+def test_structure_shapes_have_expected_cut_points_and_split_equal() -> None:
+    from crawler.common import extract_full_page_data
+    from crawler.intrapage import decode_html, extract_split, split_points
+    from experiments.intrapage_structure import SHAPES
+
+    cuts = {}
+    for name, make in SHAPES.items():
+        page = make(64 * 1024)
+        assert len(page) >= 64 * 1024
+        cuts[name] = len(split_points(decode_html(page))[1])
+        data, _ = extract_split(page, base_url="http://x/", max_chunks=3, executor=None)
+        assert data == extract_full_page_data(page, base_url="http://x/"), name
+    assert cuts["table"] <= 2 < cuts["few-large"] and cuts["sections"] > 50

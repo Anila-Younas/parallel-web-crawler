@@ -163,3 +163,16 @@ When parsing is the bottleneck (8x2), a small queue makes fetch threads wait and
 | hybrid-process | html.parser | 1.52 | 2.04 | 2.44 |
 
 Parsing holds the GIL, so threads give no speedup; with lxml they are slower than sequential (contention between threads). Only separate processes scale; the Amdahl fit gives a serial fraction of about 0.32 for hybrid-process. The two parsers produce identical extracted fields on the synthetic site (`results/parsers/agreement.json`). Free-threaded 3.14t was not measured (not installed).
+
+## Step 5: intra-page splitting depends on page structure
+
+One large page cut at safe points and parsed in 4 chunks vs parsed whole (3 reps, `results/intrapage_structure/summary.csv`). Split result was equal to the whole-page result in every run.
+
+| shape | safe cuts (2 MB) | split speedup 128 KB | 512 KB | 2 MB |
+|---|---|---|---|---|
+| sections | 7,656 | 1.31 | 1.44 | 1.48 |
+| few-large | 5,524 | 0.93 | 1.25 | 1.30 |
+| deep (30 nested divs) | 135,718 | 1.79 | 1.91 | 1.69 |
+| table (one big table) | 1 | 0.97 | 0.96 | 0.94 |
+
+A page that is one table has no safe cut, so it stays one chunk and only pays the check (about 5% slower). Small pages lose to the fixed cost of the pool. This is why the router only splits pages of at least 1 MB that have at least 8 safe cuts (`DEFAULT_SPLIT_MIN_BYTES`, `DEFAULT_SPLIT_MIN_CUTS`); everything else goes to the normal pool.

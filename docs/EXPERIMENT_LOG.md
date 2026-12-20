@@ -87,3 +87,7 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 
 `py -3.14 -m experiments.parser_agreement --size small` -> `results/parsers/agreement.json`: lxml and html.parser give the same title, headings, text, links, images, page type and content hash on all 39 pages (the synthetic HTML is well-formed, so this does not test broken markup).
 `py -3.14 -m experiments.gil_comparison --parsers lxml html.parser --workers 1 2 4 8 --reps 3 --pages 100` -> `results/gil/` (all verified). GIL build only; Python 3.14t (free-threaded) is not installed, so the no-GIL column is not measured.
+
+## 2026-12-21 Step 5: intra-page split by page structure
+
+`py -3.14 -m experiments.intrapage_structure --sizes-kb 128 512 2048 --chunks 4 --reps 3` -> `results/intrapage_structure/` (every split result equal to the whole-page parse).
