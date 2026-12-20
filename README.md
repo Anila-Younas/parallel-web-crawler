@@ -380,3 +380,40 @@ div/main/section/ul) into up to `--split-max-chunks` fragments (default `--parse
 are parsed in the parse pool and merged in document order (`crawler/intrapage.py`). The output is the
 same as a whole-page parse; this is tested in `tests/test_intrapage.py` and checked on every run of the
 crossover experiment. The option needs `--parse-mode thread` or `process`.
+
+## OpenMP, MPI and CUDA Parts (`hpc/`)
+
+Techniques from course Labs 1-11 applied to the crawled corpus. The concept-by-concept map is in
+[docs/LAB_COVERAGE.md](docs/LAB_COVERAGE.md).
+
+Setup (Windows PowerShell). A separate environment keeps the packages used by the Assignment 3
+benchmark unchanged:
+
+```powershell
+py -3.14 -m venv "$HOME\.venvs\pdc-labs"
+& "$HOME\.venvs\pdc-labs\Scripts\python.exe" -m pip install -r requirements-labs.txt
+py -3.14 -m hpc.envcheck        # what can this machine run?
+```
+
+OpenMP needs gcc, either on PATH or inside WSL (`sudo apt install build-essential`).
+
+```powershell
+# OpenMP: all tools, or one of selftest team stats schedule sync index pipeline diff budget
+py -3.14 -m hpc.native --cmd all --docs 2000 --threads 1 2 4 8
+py -3.14 -m hpc.native --cmd schedule --threads 8
+
+# MPI: hpc.mpirun finds mpiexec and the environment above
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_pagerank --nodes 200000          # add --weak for weak scaling
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_plan --pages 100000
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_crawl sample_urls.txt --output results.csv
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_crawl sample_urls.txt --mode master --output results.csv
+py -3.14 -m hpc.mpirun -n 4 hpc.mpi_deadlock --order unsafe --synchronous   # deadlocks on purpose, then aborts
+
+# CUDA: needs an NVIDIA GPU (for example Google Colab); --simulate checks correctness only
+python -m hpc.gpu --pages 1000003
+python -m hpc.gpu --simulate --pages 1003
+
+# Measurements -> results/labs/*.csv, and tests
+py -3.14 -m experiments.lab_bench
+py -3.14 -m pytest -q tests/test_hpc.py
+```

@@ -1,0 +1,9 @@
+# Optional: MPI and CUDA parts in hpc/. Install in a separate environment (see README).
+-r requirements.txt
+lxml>=5.0.0
+mpi4py>=4.1.0
+# MPI runtime with mpiexec, no administrator rights needed. Skip it if you
+# already have MS-MPI, Open MPI or MPICH.
+impi-rt>=2021.17; sys_platform == "win32"
+# CUDA kernels: needs an NVIDIA GPU, or --simulate (correctness only):
+#   pip install "numba-cuda[cu12]"

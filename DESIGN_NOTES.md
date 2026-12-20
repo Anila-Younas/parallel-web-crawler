@@ -87,3 +87,19 @@ Numbers: `results/summary.csv` (means of 5 runs) and column means from `results/
 - Serial is stable (CV at most 0.006), so the spread is in the parallel runs.
 - The Amdahl fit is poor for large hybrid: f=0.022 predicts 9.68x at p=12, measured 5.80x. The model has no overhead term and forces S(1)=1.
 - The test server runs on the same laptop and competes for the same cores.
+
+## Lab techniques: observations and synchronization (hpc/, 2026-12-20)
+Numbers: `results/labs/*.csv`, on battery, OpenMP in WSL. "Likely" = not measured separately.
+
+- **Scheduling (8 threads, uneven pages):** static 2.96x with imbalance 0.93; dynamic,8 5.15x with 0.01; guided,4 3.41x with 0.64. Page length varies by host and hosts are contiguous, so the first large static or guided blocks are uneven.
+- **Synchronization (8 threads, 841,676 updates):** race lost up to 74% of updates (lowest 221,659). Critical 0.345 s, lock 0.326 s, atomic 0.062 s, reduction 0.012 s; serial 0.057 s. Only reduction beats serial.
+- **Nested edit distance:** 2x2, 2x4 and 4x2 give 1.2-2.0x. 4x4 = 16 threads on 12 logical CPUs takes 3.5-4.3 s against 0.23-0.27 s serial: every anti-diagonal ends in a barrier, and descheduled threads hold up the rest. One thread per page pair is best (3.93x at 8).
+- **Backtracking (8 threads):** static 1.67x, dynamic,1 5.19x. Branches are very uneven. The best value is shared: atomic read, critical check-and-write.
+- **MPI PageRank (800k nodes):** 1.10x at P=2, 1.11x at P=4, 0.85x at P=8. Communication is only 16-18% of the time at P=4 and 8; the rest likely comes from memory bandwidth, since all ranks share one laptop's RAM.
+- **MPI merge sort (1M pages):** slower than serial at every P. At P=8 the local sort drops to 0.013 s but the root merge is 0.417 of 0.441 s. The merge is Python code against NumPy's compiled sort.
+- **MPI crawl (small site):** mean 5.28 s serial, 3.36 s with 4 processes, 3.09 s with 4 processes x 2 threads, 3.72 s with a master and 4 workers (the master fetches nothing).
+
+Synchronization:
+- MPI ranks share no memory. A URL belongs to exactly one rank (hash of its host), so two ranks never fetch the same page and per-host delay needs no messages.
+- Stop decisions use Allreduce, so all ranks leave the loop in the same iteration. Link exchange is a collective or Sendrecv: no circular wait.
+- Only rank 0 writes files. OpenMP threads write disjoint slots, or use a reduction, atomic or critical.

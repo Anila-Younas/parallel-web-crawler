@@ -57,3 +57,10 @@ Full matrix not run yet: `py -3.14 -m analytics.bench` (writes results/analytics
 - `--summarize-only` reproduced summary.csv exactly; `py -3.14 -m experiments.plots` wrote 15 plots to results/plots/.
 - `py -3.14 verify.py`: 13/13 cases passed. `py -3.14 -m pytest -q`: 170 passed, 1 skipped.
 - The 2026-12-16 rows remain in git history (commit 779cebc) and are not mixed into this data.
+
+## 2026-12-20 — Lab techniques: OpenMP, MPI, CUDA (hpc/)
+- Commands: `py -3.14 -m experiments.lab_bench --only omp --reps 5`, then `--only mpi --reps 3`, then `--only crawl --reps 3`.
+- Output: results/labs/openmp.csv (165 rows), mpi.csv (32 rows), mpi_crawl.csv (18 rows), system_info.json (rewritten by each command). Every variant equalled serial except the deliberate race.
+- Run on BATTERY power (power_plugged = false), so do not compare with the 2026-12-20 crawl matrix, which ran on AC power. OpenMP ran in WSL, MPI in Windows processes.
+- Two earlier attempts were discarded: one was interrupted by laptop sleep (no files written); in one MPI run the waiting ranks spun at full CPU and slowed the serial reference (2.10 s at P=1, 3.15 s at P=8). Waiting ranks now sleep (`idle_barrier`) and mpi.csv was measured again.
+- CUDA: simulator correctness check only, no timings (no NVIDIA GPU). OpenCL: blocked by Windows Application Control.
