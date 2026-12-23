@@ -11,3 +11,12 @@ pages/
 changes.csv
 snapshots/
 !sample_results_*.csv
+
+# course documents, assignments and reports stay local (not part of the code)
+Lab/
+Claude outputs/
+docs/*.docx
+docs/*.pdf
+docs/FINAL_PROJECT_PLAN.md
+docs/LAB_COVERAGE.md
+*.bak

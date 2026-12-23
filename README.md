@@ -395,8 +395,7 @@ crossover experiment. The option needs `--parse-mode thread` or `process`.
 
 ## OpenMP and MPI Parts (`hpc/`)
 
-Techniques from course Labs 1-10 applied (Lab 11, CUDA, is skipped: no NVIDIA GPU) to the crawled corpus. The concept-by-concept map is in
-[docs/LAB_COVERAGE.md](docs/LAB_COVERAGE.md).
+Techniques from course Labs 1-10 applied (Lab 11, CUDA, is skipped: no NVIDIA GPU) to the crawled corpus.
 
 Setup (Windows PowerShell). A separate environment keeps the packages used by the Assignment 3
 benchmark unchanged:
